@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { calculateCost, normalizeContext, type Usage } from "@earendil-works/pi-ai";
-import { getModels } from "@earendil-works/pi-ai/compat";
+import { getModels, isContextOverflow } from "@earendil-works/pi-ai/compat";
+import { calculateContextTokens, shouldCompact } from "@earendil-works/pi-coding-agent";
 import { beforeAll, expect, test, vi } from "vitest";
 import { warmJobLauncher } from "./helpers/warm-job-launcher.js";
 import { AcpDriver } from "../src/acp/driver.js";
@@ -238,14 +239,14 @@ test("ACP terminal exact usage replaces live estimates and recomputes every cost
 
 
 test.each([
-	[3500, 375, 1125], // occupancy exactly at context-window boundary
-	[3001, 250, 751], // rounding remainder assigned to cache reads
-	[2000, 500, 1500], // output already accounts for occupancy
-	[3501, 1000, 3000], // genuine overflow
-	[0, 1000, 3000], // invalid occupancy
-	[-1, 1000, 3000],
-	[NaN, 1000, 3000],
-])("ACP occupancy %s adjusts context components only when proven to fit", async (used, input, cacheRead) => {
+	[3500, 375, 1125, 3500], // occupancy exactly at context-window boundary
+	[3001, 250, 751, 3001], // rounding remainder assigned to cache reads
+	[2000, 500, 1500, 2000], // output already accounts for occupancy
+	[3501, 1000, 3000, 3501], // genuine overflow
+	[0, 1000, 3000, 10000], // invalid occupancy
+	[-1, 1000, 3000, 10000],
+	[NaN, 1000, 3000, 10000],
+])("ACP occupancy %s sets context totalTokens and adjusts overflow components only when proven to fit", async (used, input, cacheRead, totalTokens) => {
 	const driver = new AcpDriver({
 		bin: process.execPath,
 		binArgs: [fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url))],
@@ -253,8 +254,98 @@ test.each([
 		log: () => {},
 	});
 	const { usage } = await finalUsage(driver, { full: "claude-sonnet-4-6", id: "claude-sonnet-4-6" }, "acp", 3500);
-	expect(usage).toMatchObject({ input, cacheRead, output: 2000, cacheWrite: 4000, totalTokens: 10000 });
+	expect(usage).toMatchObject({ input, cacheRead, output: 2000, cacheWrite: 4000, totalTokens });
 	expect(usage.cost.total).toBeCloseTo(0.0489, 12);
+});
+
+test("ACP multi-step aggregate usage reports real context occupancy so Pi does not compact every turn", () => {
+	// Reproduces real session failure: ~100 internal tool calls accumulate 45.6M
+	// aggregate billing tokens while actual context occupancy is 69,257 (~6.9% of 1M).
+	const usage = emptyUsage();
+	toPiUsage(
+		{
+			input_tokens: 1_062_704,
+			output_tokens: 212_674,
+			cache_read_tokens: 44_392_802,
+			cache_write_tokens: 0,
+			total_tokens: 69_257,
+		},
+		usage,
+		"gemini-4-neon-xhigh",
+		undefined,
+		1_000_000,
+		69_257,
+		true,
+	);
+	expect(usage.totalTokens).toBe(69_257);
+	expect(usage.input + usage.cacheRead).toBe(69_257);
+	expect(usage.cost.total).toBeCloseTo(13.0371423, 6);
+	expect(calculateContextTokens(usage)).toBe(69_257);
+	expect(shouldCompact(calculateContextTokens(usage), 1_000_000, { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 })).toBe(false);
+	expect(isContextOverflow({
+		role: "assistant",
+		content: [],
+		api: "agy-bridge" as any,
+		provider: "antigravity",
+		model: "gemini-4-neon-xhigh",
+		usage,
+		stopReason: "stop",
+		timestamp: 0,
+	}, 1_000_000)).toBe(false);
+});
+
+test("ACP medium multi-step turn below contextWindow still uses observed occupancy for totalTokens", () => {
+	// Raw history (990K) <= 1M contextWindow so overflow clamp does not run,
+	// yet raw sum (995K) would exceed 1M - 16,384 reserveTokens and falsely compact!
+	const usage = emptyUsage();
+	toPiUsage(
+		{
+			input_tokens: 100_000,
+			output_tokens: 5_000,
+			cache_read_tokens: 890_000,
+			total_tokens: 110_000,
+		},
+		usage,
+		"gemini-4-neon-xhigh",
+		undefined,
+		1_000_000,
+		110_000,
+		true,
+	);
+	expect(usage.totalTokens).toBe(110_000);
+	expect(usage.input).toBe(100_000);
+	expect(usage.cacheRead).toBe(890_000);
+	expect(shouldCompact(calculateContextTokens(usage), 1_000_000, { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 })).toBe(false);
+});
+
+test("ACP derived context total (no usage_update) prevents phantom compaction and overflow", () => {
+	const usage = emptyUsage();
+	toPiUsage(
+		{
+			input_tokens: 20_000,
+			output_tokens: 2_000,
+			cache_read_tokens: 1_100_000,
+			total_tokens: 122_000,
+		},
+		usage,
+		"gemini-4-neon-xhigh",
+		undefined,
+		1_000_000,
+		undefined,
+		true,
+	);
+	expect(usage.totalTokens).toBe(122_000);
+	expect(usage.input + usage.cacheRead).toBe(120_000);
+	expect(shouldCompact(calculateContextTokens(usage), 1_000_000, { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 })).toBe(false);
+});
+
+test("ACP live usage_update without billing counters still populates totalTokens", () => {
+	const usage = emptyUsage();
+	toPiUsage({ total_tokens: 42_000 }, usage, "gemini-4-neon-xhigh", undefined, 1_000_000, 42_000, true);
+	expect(usage.totalTokens).toBe(42_000);
+	expect(usage.input).toBe(0);
+	expect(usage.output).toBe(0);
+	expect(usage.cost.total).toBe(0);
 });
 
 test.each(["occupancy-park", "occupancy-park-text"])("ACP %s retains occupancy and raw billing at a park before final usage", async scenario => {
@@ -283,6 +374,74 @@ test.each(["occupancy-park", "occupancy-park-text"])("ACP %s retains occupancy a
 		const answer = await stream.result();
 		expect(answer.stopReason).toBe("toolUse");
 		expect(answer.usage.input + answer.usage.cacheRead).toBe(scenario.endsWith("text") ? 39 : 40);
+		expect(answer.usage.totalTokens).toBe(40);
 		expect(answer.usage.cost.input).toBeCloseTo(0.0009, 12);
 	} finally { rt.failAll("fixture cleanup"); await driver.close("shutdown"); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("ACP re-entered parked turn does not re-bill estimatedInputTokens or prior output", async () => {
+	const entry = { full: "claude-sonnet-4-6", id: "claude-sonnet-4-6" };
+	let sawP1 = false;
+	const driver = new AcpDriver({
+		bin: process.execPath,
+		binArgs: [fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url))],
+		extraEnv: { ACP_FAKE_SCENARIO: "park" },
+		usageEstimate: "estimate",
+		log: () => {},
+	});
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-park-reentry-usage-"));
+	const rt = new ToolRoundTrips(driver);
+	const run = driver.run.bind(driver);
+	vi.spyOn(driver, "run").mockImplementation(async (request) => {
+		const handle = await run(request);
+		return {
+			...handle,
+			next: async () => {
+				const event = await handle.next();
+				if (event?.type === "text" && event.delta === "P1") sawP1 = true;
+				return event;
+			},
+		};
+	});
+	const simple = createStreamSimple({
+		entries: [entry],
+		acpDriver: driver,
+		engine: "acp",
+		store: new SessionStore(path.join(dir, "sessions.json")),
+		roundTrips: rt,
+	});
+	const piModel = toPiModel(entry);
+	try {
+		const firstStream = simple(
+			piModel,
+			normalizeContext({ messages: [{ role: "user", content: "word ".repeat(50).trim(), timestamp: 0 }] }),
+			{ cwd: dir } as any,
+		);
+		await vi.waitFor(() => expect(sawP1).toBe(true));
+		const toolPromise = rt.onToolCall("park-1", "read", {}, new AbortController().signal);
+		const first = await firstStream.result();
+		expect(first.stopReason).toBe("toolUse");
+		expect(first.usage.input).toBe(50);
+		expect(first.usage.output).toBe(1);
+
+		const secondStream = simple(
+			piModel,
+			normalizeContext({
+				messages: [
+					{ role: "user", content: "word ".repeat(50).trim(), timestamp: 0 },
+					first,
+					{ role: "toolResult", toolCallId: "park-1", toolName: "read", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 1 },
+				],
+			}),
+			{ cwd: dir } as any,
+		);
+		const [second] = await Promise.all([secondStream.result(), toolPromise]);
+		expect(second.stopReason).toBe("stop");
+		expect(second.usage.input).toBe(0);
+		expect(second.usage.output).toBe(1);
+	} finally {
+		rt.failAll("fixture cleanup");
+		await driver.close("shutdown");
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}, 15_000);

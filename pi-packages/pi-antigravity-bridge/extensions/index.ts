@@ -55,9 +55,24 @@ import {
 	defaultEscalateAfterMs,
 	formatEscalatedAck,
 	formatPollAnswer,
+	resolvePollWaitMs,
 	rotateAgySession,
+	sessionKey,
 	type NativeDisplayEvent,
 } from "../src/provider.js";
+import {
+	fanoutSessionRewrite,
+	forgetPromptSession,
+	forgetSessionCwd,
+	forgetSessionMode,
+	recordPromptCapture,
+	registerRewriteHook,
+	rememberSessionCwd,
+	rememberSessionMode,
+	rememberSummarySession,
+	resolvePromptCapture,
+	sessionModeFor,
+} from "../src/session-cwd.js";
 import { PollRunFolder, type PollRunData } from "../src/poll-fold.js";
 import {
 	createNativeApprovalBase,
@@ -763,9 +778,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		let lastUsageStatus = "";
 		pi.on("message_update", (event, ctx) => {
 			if (!ctx.hasUI || event.message.role !== "assistant" || event.message.provider !== "antigravity" || loadConfig().acp.usageEstimate === "off") return;
-			const { input, output } = event.message.usage;
-			const status = `ACP ≈ ${input} in / ${output} out`;
-			if (status !== lastUsageStatus) {
+			const { input, output, totalTokens } = event.message.usage;
+			const status = input > 0 || output > 0
+				? `ACP ≈ ${input} in / ${output} out`
+				: totalTokens > 0
+					? `ACP ctx ${totalTokens}`
+					: "";
+			if (status && status !== lastUsageStatus) {
 				lastUsageStatus = status;
 				setDimStatus(ctx.ui, "agy-usage", status);
 			}
@@ -789,6 +808,33 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	}
 	let systemPromptOptions: BuildSystemPromptOptions | undefined;
 	let sessionMode: string | undefined;
+	let instanceSessionId: string | null = null;
+	let unregisterRewriteHook: (() => void) | null = null;
+	const attachRewriteHook = () => {
+		if (unregisterRewriteHook) return;
+		unregisterRewriteHook = registerRewriteHook((event) => {
+			if (stopped) return;
+			const key = sessionKey({ sessionId: event.sessionId }, event.cwd, engine);
+			rotateAgySession(store, event.sessionId, event.cwd, engine, event.checkpoint);
+			const discardedActive = roundTrips.discardRotatedSession(
+				key,
+				store.generation(key),
+				event.reason === "compaction"
+					? "Session compacted; stale parked turn discarded"
+					: "Session branch changed; stale parked turn discarded",
+			);
+			if (discardedActive) {
+				void activeDriver().close("recycle", `session ${event.reason}`).catch(() => {});
+			}
+		});
+	};
+	attachRewriteHook();
+	pi.on("session_before_compact", (event, ctx) => {
+		rememberSummarySession(event.signal, ctx.sessionManager?.getSessionId?.());
+	});
+	pi.on("session_before_tree", (event, ctx) => {
+		rememberSummarySession(event.signal, ctx.sessionManager?.getSessionId?.());
+	});
 	pi.on("session_compact", (event, ctx) => {
 		// Pi 1.6 can emit the first entry with matching summary text. Its
 		// canonical projection instead uses the last compaction on the branch.
@@ -800,15 +846,43 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			checkpoint = entry;
 			break;
 		}
-		rotateAgySession(store, ctx.sessionManager.getSessionId(), ctx.cwd, engine, checkpoint);
+		fanoutSessionRewrite({
+			sessionId: ctx.sessionManager.getSessionId(),
+			cwd: ctx.cwd,
+			reason: "compaction",
+			checkpoint,
+		});
+	});
+	pi.on("session_tree", (_event, ctx) => {
+		fanoutSessionRewrite({
+			sessionId: ctx.sessionManager.getSessionId(),
+			cwd: ctx.cwd,
+			reason: "tree",
+		});
 	});
 	pi.on("before_agent_start", (event, ctx) => {
 		systemPromptOptions = event.systemPromptOptions;
 		sessionMode = ctx.mode;
+		const sid = ctx.sessionManager?.getSessionId?.() ?? instanceSessionId;
+		if (sid) {
+			instanceSessionId = sid;
+			rememberSessionCwd(sid, ctx.cwd);
+			rememberSessionMode(sid, ctx.mode);
+		}
+		recordPromptCapture(event.systemPrompt, event.systemPromptOptions, sid);
+	});
+	pi.on("agent_start", (_event, ctx) => {
+		const sid = ctx.sessionManager?.getSessionId?.() ?? instanceSessionId;
+		recordPromptCapture(ctx.getSystemPrompt?.(), resolvePromptCapture(undefined, sid) ?? systemPromptOptions, sid);
+	});
+	pi.on("turn_start", (_event, ctx) => {
+		const sid = ctx.sessionManager?.getSessionId?.() ?? instanceSessionId;
+		recordPromptCapture(ctx.getSystemPrompt?.(), resolvePromptCapture(undefined, sid) ?? systemPromptOptions, sid);
 	});
 	const streamSimple = createStreamSimple({
-		getSystemPromptOptions: () => systemPromptOptions,
-		getSessionMode: () => sessionMode,
+		getSystemPromptOptions: (assembledPrompt, sid) =>
+			resolvePromptCapture(assembledPrompt, sid ?? instanceSessionId) ?? systemPromptOptions,
+		getSessionMode: (sid) => sessionModeFor(sid ?? instanceSessionId, sessionMode),
 		getRunCommandGuard: () => getGuardContext(),
 		entries,
 		store,
@@ -907,8 +981,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		sessionMode = ctx.mode;
 		if (shutdownFlight) await shutdownFlight;
 		stopped = false;
+		const sid = ctx.sessionManager?.getSessionId?.() ?? null;
+		instanceSessionId = sid;
+		if (sid) {
+			rememberSessionCwd(sid, ctx.cwd);
+			rememberSessionMode(sid, ctx.mode);
+		}
 		projectTrusted = ctx.isProjectTrusted();
 		claimActive();
+		attachRewriteHook();
 		if (ctx.hasUI) activeUi = ctx.ui;
 		sweepStagedAgyHomes();
 		const migrationNotice = (message: string) => {
@@ -959,7 +1040,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		if (ctx.model?.provider === "antigravity") await ensureBridgeStarted();
 	});
 	pi.on("model_select", async (event, ctx) => {
-		sessionMode = (ctx as { mode?: string }).mode ?? sessionMode;
+		const mode = (ctx as { mode?: string }).mode;
+		sessionMode = mode ?? sessionMode;
+		const sid = ctx.sessionManager?.getSessionId?.() ?? instanceSessionId;
+		if (sid && mode) rememberSessionMode(sid, mode);
 		if (ctx.hasUI) activeUi = ctx.ui;
 		projectTrusted = ctx.isProjectTrusted();
 		if (event.model.provider === "antigravity") await ensureBridgeStarted();
@@ -1093,7 +1177,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			tools.push({
 				name: POLL_TOOL_NAME,
 				description:
-					"Fetch the result of a long-running bridge tool call that answered STILL RUNNING with a callId. Poll again if it still reports running; the result or an error arrives here.",
+					"Fetch the result of a long-running bridge tool call that answered STILL RUNNING with a callId. Waits briefly (up to ~15s) for completion before returning STILL RUNNING; poll again if it still reports running.",
 				inputSchema: {
 					type: "object",
 					properties: { callId: { type: "string", description: "callId from the STILL RUNNING answer" } },
@@ -1112,15 +1196,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			signal: AbortSignal,
 		) => {
 			// Bridge-local, like activate_skill: answered from the escalation
-			// registry, never parked into pi.
+			// registry, never parked into pi. Long-polls briefly when still running.
 			if (name === POLL_TOOL_NAME) {
 				const wanted = typeof args.callId === "string" ? args.callId : "";
 				mcpLog("poll-tool", { callId: wanted });
-				const view = roundTrips.poll(wanted);
-				// Internal peeks stay pure; only an actual terminal poll answer counts.
-				// As upstream, a disconnect during the response write is not observable.
-				if (view && view.state !== "running") roundTrips.markDelivered(wanted);
-				return Promise.resolve(formatPollAnswer(wanted, view));
+				return roundTrips.waitForPoll(wanted, resolvePollWaitMs(), signal).then((view) => {
+					// Internal peeks stay pure; only an actual terminal poll answer counts.
+					// As upstream, a disconnect during the response write is not observable.
+					if (view && view.state !== "running") roundTrips.markDelivered(wanted);
+					return formatPollAnswer(wanted, view);
+				});
 			}
 			if (name === TOOL_INFO_TOOL_NAME) {
 				const { proxied } = partitionBridgeTools(getBridgeTools());
@@ -1358,9 +1443,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		stopped = true;
 		lifecycleEpoch++;
 		bridgeReady = false;
+		unregisterRewriteHook?.();
+		unregisterRewriteHook = null;
+		const sid = ctx?.sessionManager?.getSessionId?.() ?? instanceSessionId;
+		if (sid) {
+			forgetSessionCwd(sid);
+			forgetSessionMode(sid);
+			forgetPromptSession(sid);
+		}
 		roundTrips.clearReplayTurns();
 		const flight = (async () => {
 			await startFlight?.catch(() => {});
+			// Ensure queued session bindings/rotations hit disk before /reload reloads.
+			await store.flush();
 			// Stop notifications from reaching a UI that has been torn down.
 			activeUi = null;
 			activeInstances.delete(instanceId);
@@ -1456,6 +1551,7 @@ interface PendingConfig {
 	askTool?: boolean;
 	webTools?: boolean;
 	bridgeTools?: BridgeTools;
+	historySync?: boolean;
 	digest?: boolean;
 	systemPrompt?: boolean;
 }
@@ -1477,7 +1573,8 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("AskAntigravity model:", config.defaultModel),
 		row("AskAntigravity thinking:", config.defaultThinking),
 		row("bridge tools:", config.bridgeTools),
-		row("digest:", config.digest ? "on" : "off"),
+		row("history sync:", config.historySync ? "on (cache-safe)" : "off"),
+		row("digest:", config.digest ? "on (legacy)" : "off"),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
 		row("runCommandGuard:", config.runCommandGuard ? "on (non-tui)" : "off"),
 	];
@@ -1494,7 +1591,7 @@ function statusText(ctx: AgyCommandCtx): string {
 		`  sessions:      ${ctx.store.size} bound`,
 		`  config:        ${CONFIG_PATH}`,
 		"",
-		"Subcommands: /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy clear, /agy doctor",
+		"Subcommands: /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy history-sync on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy clear, /agy doctor",
 	].join("\n");
 }
 
@@ -1502,7 +1599,7 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|clear]",
+			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|none|tools [hide|show <name>|reset]|web on|off|history-sync on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|clear]",
 		handler: async (args, cmdCtx: ExtensionCommandContext) => {
 			const ui = cmdCtx.ui;
 			if (ui) ctx.setUi(ui);
@@ -1675,7 +1772,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					return;
 				}
 				const dir = agyConversationDir(engine, conversationId);
-				const rest = (args ?? "").trim().split(/\s+/);
+				const rest = (args ?? "").trim().split(/\s+/).slice(1);
 
 				// /agy tasks tail <id>: last bytes of one task log into chat.
 				// Resolved against the scanned list, not a rebuilt filename:
@@ -1955,17 +2052,31 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				}
 				return;
 			}
+			if (sub === "history-sync") {
+				if (val === "on" || val === "off") {
+					const next = saveConfig({ historySync: val === "on" });
+					notifyUi(ui,
+						next.historySync
+							? "history-sync on. Fresh conversations (/fork, provider switch, reload) receive a one-shot handoff and mixed-provider turns inject only missed foreign turns. Consecutive Antigravity turns stay cache-clean."
+							: "history-sync off. Non-compaction fresh-session bootstrap and foreign-provider deltas are disabled (compaction and /tree divergence rotations still protect history).",
+						"info",
+					);
+				} else {
+					notifyUi(ui, `history-sync: ${loadConfig().historySync ? "on" : "off"}\nusage: /agy history-sync on|off`, "info");
+				}
+				return;
+			}
 			if (sub === "digest") {
 				if (val === "on" || val === "off") {
 					const next = saveConfig({ digest: val === "on" });
 					notifyUi(ui,
 						next.digest
-							? "digest on. pi-side context (compaction summaries, other-provider turns) is injected into each agy prompt. Note: this defeats agy's prompt cache (~25-30k tokens re-billed per turn)."
-							: "digest off. agy prompts contain only your message; agy's prompt cache stays stable. Enable when mixing providers in one session and agy must see pi-side context.",
+							? "digest on (legacy). Note: cache-safe history-sync is already enabled by default via /agy history-sync."
+							: "digest off. Cache-safe history-sync remains controlled by /agy history-sync (default on).",
 						"info",
 					);
 				} else {
-					notifyUi(ui, `digest: ${loadConfig().digest ? "on" : "off"}\nusage: /agy digest on|off`, "info");
+					notifyUi(ui, `digest: ${loadConfig().digest ? "on" : "off"}\nusage: /agy digest on|off (superseded by cache-safe /agy history-sync)`, "info");
 				}
 				return;
 			}
@@ -2094,10 +2205,18 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			values: ["0", "1", "5", "10", "15", "30", "60", "120", "360", "720", "1440"],
 		},
 		{
-			id: "digest",
-			label: "Context digest",
+			id: "history-sync",
+			label: "History sync",
 			description:
-				"Inject a delta of pi-side context into each agy prompt. Defeats agy's prompt cache (~25-30k tokens re-billed per turn).",
+				"Cache-safe automatic history continuity: one-shot handoff on fresh conversations (/fork, provider switch, reload) and missed foreign-provider turns; zero overhead on consecutive Antigravity turns.",
+			currentValue: config.historySync ? "on" : "off",
+			values: ["on", "off"],
+		},
+		{
+			id: "digest",
+			label: "Context digest (legacy)",
+			description:
+				"Legacy per-turn delta digest toggle (superseded by cache-safe History sync).",
 			currentValue: config.digest ? "on" : "off",
 			values: ["on", "off"],
 		},
@@ -2139,6 +2258,8 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 					pending.bridgeTools = newValue as BridgeTools;
 				} else if (id === "turn-cap") {
 					pending.turnTimeoutMin = Number(newValue);
+				} else if (id === "history-sync") {
+					pending.historySync = newValue === "on";
 				} else if (id === "digest") {
 					pending.digest = newValue === "on";
 				} else if (id === "system-prompt") {
@@ -2186,6 +2307,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			pending.defaultModel !== undefined ? `AskAntigravity model=${next.defaultModel}` : null,
 			pending.defaultThinking !== undefined ? `AskAntigravity thinking=${next.defaultThinking}` : null,
 			pending.bridgeTools !== undefined ? `bridge=${next.bridgeTools}` : null,
+			pending.historySync !== undefined ? `history-sync=${next.historySync ? "on" : "off"}` : null,
 			pending.digest !== undefined ? `digest=${next.digest ? "on" : "off"}` : null,
 			pending.systemPrompt !== undefined ? `system-prompt=${next.systemPrompt ? "on" : "off"}` : null,
 			pending.turnTimeoutMin !== undefined ? `turn cap=${next.turnTimeoutMin === 0 ? "off" : `${next.turnTimeoutMin}m`}` : null,

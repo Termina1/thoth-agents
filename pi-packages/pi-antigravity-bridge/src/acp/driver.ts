@@ -104,6 +104,15 @@ interface ActiveTurn {
 	/** Observed context occupancy, never carried into a subsequent turn. */
 	contextUsed: number | undefined;
 	lastUsageEstimate?: AgyUsage;
+	/** Snapshot of synthetic estimate counters captured at the last bridge park,
+	 *  so re-entered AssistantMessage slices only bill incremental output and
+	 *  never duplicate estimatedInputTokens across every tool call in turn 1. */
+	parkedEstimateBaseline?: {
+		textTokens: number;
+		thoughtTokens: number;
+		textDeltas: number;
+		thoughtDeltas: number;
+	};
 	modelOutputSeen: boolean;
 	sawResult: boolean;
 	/** True once the prompt RPC was issued. Abort before this point has
@@ -189,6 +198,15 @@ export class AcpDriver implements TurnDriver {
 			t.parks += 1;
 			this.#clearIdle(t);
 			this.#pauseOverall(t);
+			// The parked AssistantMessage already carried the estimate emitted
+			// up to this point; re-entered slices must only bill new output.
+			t.parkedEstimateBaseline = {
+				textTokens: t.textTokens,
+				thoughtTokens: t.thoughtTokens,
+				textDeltas: t.textDeltas,
+				thoughtDeltas: t.thoughtDeltas,
+			};
+			t.lastUsageEstimate = undefined;
 		}
 		this.#emit(t, activity);
 	}
@@ -864,10 +882,12 @@ export class AcpDriver implements TurnDriver {
 		// none. Runs BEFORE close so the usage activity drains through the
 		// normal #nextActivity loop (provider maps it onto partial.usage).
 		if (outcome.status === "OK" && !outcome.aborted && outcome.usage === undefined) {
-			const usage = this.#syntheticUsage(turn);
-			if (usage) {
-				outcome.usage = usage;
-				this.#emitUsage(turn, usage);
+			const fullUsage = this.#syntheticUsage(turn, true);
+			if (fullUsage) {
+				outcome.usage = fullUsage;
+				const sliceUsage = this.#syntheticUsage(turn, false);
+				if (sliceUsage) this.#emitUsage(turn, sliceUsage);
+				else if (turn.contextUsed !== undefined) this.#emitUsage(turn, { total_tokens: turn.contextUsed });
 			}
 		}
 		turn.closed = true;
@@ -921,7 +941,7 @@ export class AcpDriver implements TurnDriver {
 		this.#emit(turn, { type: "usage", usage, observedOccupancy: turn.contextUsed });
 	}
 
-	#syntheticUsage(turn: ActiveTurn): AgyUsage | undefined {
+	#syntheticUsage(turn: ActiveTurn, fullTurn: boolean = false): AgyUsage | undefined {
 		const mode = this.#usageMode();
 		if (mode === "off") return undefined;
 		// Superseded only by EXACT PromptResponse.usage. Diagnostic usage-shaped
@@ -929,22 +949,27 @@ export class AcpDriver implements TurnDriver {
 		// the connection outlives turns and no exact data ever replaces them
 		// on ACP 1.1.1 (peer review 2026-09-23).
 		if (this.#conn?.exactUsageSeen) return undefined;
+		const base = !fullTurn ? turn.parkedEstimateBaseline : undefined;
 		const usage = synthesizeUsage({
 			mode,
-			prompt: turn.request.prompt,
-			contextText: turn.request.contextBlock?.text,
-			inputTokens: turn.estimatedInputTokens,
-			textTokens: turn.textTokens,
-			thoughtTokens: turn.thoughtTokens,
-			textDeltas: turn.textDeltas,
-			thoughtDeltas: turn.thoughtDeltas,
+			prompt: base ? "" : turn.request.prompt,
+			contextText: base ? undefined : turn.request.contextBlock?.text,
+			inputTokens: base ? 0 : turn.estimatedInputTokens,
+			textTokens: base ? Math.max(0, turn.textTokens - base.textTokens) : turn.textTokens,
+			thoughtTokens: base ? Math.max(0, turn.thoughtTokens - base.thoughtTokens) : turn.thoughtTokens,
+			textDeltas: base ? Math.max(0, turn.textDeltas - base.textDeltas) : turn.textDeltas,
+			thoughtDeltas: base ? Math.max(0, turn.thoughtDeltas - base.thoughtDeltas) : turn.thoughtDeltas,
 		});
 		return usage && turn.contextUsed !== undefined ? { ...usage, total_tokens: turn.contextUsed } : usage;
 	}
 
 	/** Billing fields remain aggregate; only pi's context gauge is corrected. */
 	#contextCorrectedUsage(turn: ActiveTurn, usage: AgyUsage): AgyUsage {
-		const derived = (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) + Math.ceil((usage.cache_read_tokens ?? 0) / (turn.toolBatches + 1));
+		const derived =
+			(usage.input_tokens ?? 0)
+			+ (usage.output_tokens ?? 0)
+			+ (usage.cache_write_tokens ?? 0)
+			+ Math.ceil((usage.cache_read_tokens ?? 0) / (turn.toolBatches + 1));
 		return { ...usage, total_tokens: turn.contextUsed ?? derived };
 	}
 

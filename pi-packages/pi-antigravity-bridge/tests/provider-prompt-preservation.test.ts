@@ -166,6 +166,7 @@ async function capturePrompt(
 	engine: "stream-json" | "acp",
 	seen: SeenRequest,
 	digest = false,
+	historySync = true,
 ): Promise<void> {
 	// Keep prompt assertions independent of persisted config and inherited
 	// AGY_* values. The caller also supplies a disposable HOME/USERPROFILE.
@@ -173,6 +174,7 @@ async function capturePrompt(
 	for (const [key] of previousAgy) delete process.env[key];
 	process.env.AGY_MODE = "accept-edits";
 	process.env.AGY_DIGEST = digest ? "1" : "0";
+	process.env.AGY_HISTORY_SYNC = historySync ? "1" : "0";
 	process.env.AGY_SYSTEM_PROMPT = "0";
 	try {
 		const driver = capturingDriver(seen);
@@ -197,9 +199,9 @@ async function capturePrompt(
 	}
 }
 
-test("stream-json preserves the current user task before normalized trailing context", async () => {
+test("stream-json preserves the current user task before normalized trailing context (historySync off)", async () => {
 	const seen: SeenRequest = { calls: 0 };
-	await capturePrompt(normalizedTurn(), "stream-json", seen);
+	await capturePrompt(normalizedTurn(), "stream-json", seen, false, false);
 
 	assert.equal(seen.calls, 1);
 	assert.equal(
@@ -209,6 +211,18 @@ test("stream-json preserves the current user task before normalized trailing con
 	assert.equal((seen.opts?.prompt.match(/CURRENT_TASK_MARKER/g) ?? []).length, 1);
 	assert.equal(seen.opts?.prompt.includes("HISTORICAL_TASK_MARKER"), false);
 	assert.ok((seen.opts?.prompt.indexOf("TRAILING_CONTEXT_ONE") ?? -1) < (seen.opts?.prompt.indexOf("TRAILING_CONTEXT_TWO") ?? -1));
+});
+
+test("stream-json bootstraps prior history once on a fresh session while preserving the user suffix", async () => {
+	const seen: SeenRequest = { calls: 0 };
+	await capturePrompt(normalizedTurn(), "stream-json", seen, false, true);
+
+	const prompt = seen.opts?.prompt ?? "";
+	assert.equal(seen.calls, 1);
+	assert.equal((prompt.match(/HISTORICAL_TASK_MARKER/g) ?? []).length, 1);
+	assert.equal((prompt.match(/PRIOR_ASSISTANT_MARKER/g) ?? []).length, 1);
+	assert.equal((prompt.match(/CURRENT_TASK_MARKER/g) ?? []).length, 1);
+	assert.ok(prompt.endsWith(["CURRENT_TASK_MARKER", "TRAILING_CONTEXT_ONE", "TRAILING_CONTEXT_TWO"].join("\n\n")));
 });
 
 test("ACP preserves Hola before a normalized language reminder", async () => {
@@ -240,12 +254,18 @@ test("ACP leaves a single user prompt unchanged", async () => {
 	assert.equal(seen.opts?.prompt, "Hola");
 });
 
-test("ACP preserves the current user suffix without replaying history", async () => {
+test("ACP preserves the current user suffix and bootstraps prior history into embeddedContext once", async () => {
 	const seen: SeenRequest = { calls: 0 };
 	await capturePrompt(normalizedTurn(), "acp", seen);
 
 	assert.equal(seen.calls, 1);
 	assert.equal(seen.opts?.prompt, "CURRENT_TASK_MARKER\n\nTRAILING_CONTEXT_ONE\n\nTRAILING_CONTEXT_TWO");
+	const embedded = seen.opts?.contextBlock?.text ?? "";
+	assert.match(embedded, /HISTORICAL_TASK_MARKER/);
+	assert.match(embedded, /PRIOR_ASSISTANT_MARKER/);
+	assert.doesNotMatch(embedded, /CURRENT_TASK_MARKER/);
+	assert.doesNotMatch(embedded, /TRAILING_CONTEXT_ONE/);
+	assert.doesNotMatch(embedded, /TRAILING_CONTEXT_TWO/);
 });
 
 test("stream-json digest excludes the entire current user suffix", async () => {
@@ -259,10 +279,10 @@ test("stream-json digest excludes the entire current user suffix", async () => {
 	assert.equal((prompt.match(/TRAILING_CONTEXT_TWO/g) ?? []).length, 1);
 	assert.equal((prompt.match(/HISTORICAL_TASK_MARKER/g) ?? []).length, 1);
 	assert.match(prompt, /\[earlier user message\]\nHISTORICAL_TASK_MARKER/);
-	assert.match(prompt, /\[assistant turn from other-provider\]\nPRIOR_ASSISTANT_MARKER/);
+	assert.match(prompt, /\[assistant (?:turn )?from other-provider\]\nPRIOR_ASSISTANT_MARKER/);
 });
 
-test("ACP digest keeps its legacy last-message exclusion", async () => {
+test("ACP excludes the entire current user suffix from embedded context without duplication", async () => {
 	const seen: SeenRequest = { calls: 0 };
 	await capturePrompt(normalizedTurn(), "acp", seen, true);
 
@@ -270,8 +290,8 @@ test("ACP digest keeps its legacy last-message exclusion", async () => {
 	assert.equal(seen.opts?.prompt, "CURRENT_TASK_MARKER\n\nTRAILING_CONTEXT_ONE\n\nTRAILING_CONTEXT_TWO");
 	const embedded = seen.opts?.contextBlock?.text ?? "";
 	assert.match(embedded, /HISTORICAL_TASK_MARKER/);
-	assert.match(embedded, /CURRENT_TASK_MARKER/);
-	assert.match(embedded, /TRAILING_CONTEXT_ONE/);
+	assert.doesNotMatch(embedded, /CURRENT_TASK_MARKER/);
+	assert.doesNotMatch(embedded, /TRAILING_CONTEXT_ONE/);
 	assert.doesNotMatch(embedded, /TRAILING_CONTEXT_TWO/);
 });
 
@@ -287,7 +307,7 @@ test("stream-json keeps a full-user compaction suffix once with digest off", asy
 	assert.equal((prompt.match(/TRAILING_CONTEXT_TWO/g) ?? []).length, 1);
 });
 
-test("stream-json does not repeat a compaction summary from the full-user suffix", async () => {
+test("stream-json extracts a canonical compaction summary cleanly once without duplicating the user suffix", async () => {
 	const seen: SeenRequest = { calls: 0 };
 	await capturePrompt(normalizedCompactionTurn(false), "stream-json", seen, true);
 
@@ -297,7 +317,8 @@ test("stream-json does not repeat a compaction summary from the full-user suffix
 	assert.equal((prompt.match(/CURRENT_TASK_MARKER/g) ?? []).length, 1);
 	assert.equal((prompt.match(/TRAILING_CONTEXT_ONE/g) ?? []).length, 1);
 	assert.equal((prompt.match(/TRAILING_CONTEXT_TWO/g) ?? []).length, 1);
-	assert.doesNotMatch(prompt, /\[pi compaction summary\]/);
+	assert.match(prompt, /\[pi compaction summary\]/);
+	assert.ok(prompt.endsWith("CURRENT_TASK_MARKER\n\nTRAILING_CONTEXT_ONE\n\nTRAILING_CONTEXT_TWO"));
 });
 
 test("stream-json retains a compaction summary before the current suffix", async () => {
@@ -314,17 +335,17 @@ test("stream-json retains a compaction summary before the current suffix", async
 	assert.match(prompt, /COMPACTION_PRE_SUFFIX_ASSISTANT/);
 });
 
-test("ACP retains compaction digest behavior for a full-user suffix", async () => {
+test("ACP places a canonical compaction summary in embeddedContext once without duplicating into prompt", async () => {
 	const seen: SeenRequest = { calls: 0 };
 	await capturePrompt(normalizedCompactionTurn(false), "acp", seen, true);
 
 	assert.equal(seen.calls, 1);
-	assert.match(seen.opts?.prompt ?? "", /COMPACTION_SUMMARY_MARKER/);
-	assert.ok(seen.opts?.prompt.endsWith("CURRENT_TASK_MARKER\n\nTRAILING_CONTEXT_ONE\n\nTRAILING_CONTEXT_TWO"));
+	assert.equal(seen.opts?.prompt, "CURRENT_TASK_MARKER\n\nTRAILING_CONTEXT_ONE\n\nTRAILING_CONTEXT_TWO");
 	const embedded = seen.opts?.contextBlock?.text ?? "";
 	assert.equal((embedded.match(/COMPACTION_SUMMARY_MARKER/g) ?? []).length, 1);
-	assert.match(embedded, /CURRENT_TASK_MARKER/);
-	assert.match(embedded, /TRAILING_CONTEXT_ONE/);
+	assert.match(embedded, /\[pi compaction summary\]/);
+	assert.doesNotMatch(embedded, /CURRENT_TASK_MARKER/);
+	assert.doesNotMatch(embedded, /TRAILING_CONTEXT_ONE/);
 	assert.doesNotMatch(embedded, /TRAILING_CONTEXT_TWO/);
 });
 

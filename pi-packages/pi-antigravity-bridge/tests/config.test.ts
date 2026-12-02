@@ -31,7 +31,7 @@ test("config: load/save expose only current runtime settings", () => {
 	try {
 		const keys = [
 			"acp", "agent", "approvals", "askTool", "bridgeDiscovery", "bridgeTools",
-			"defaultModel", "defaultThinking", "digest", "engine", "escalateLongTools", "inactivityTimeoutMin",
+			"defaultModel", "defaultThinking", "digest", "engine", "escalateLongTools", "historySync", "inactivityTimeoutMin",
 			"mode", "queueTimeoutMs", "readOnly", "runCommandGuard", "skipPermissions", "startupTimeoutMs", "systemPrompt",
 			"turnTimeoutMin", "webTools",
 		];
@@ -304,6 +304,30 @@ test("config: runCommandGuard defaults true, round-trips, preserves on unrelated
 		fs.writeFileSync(p, JSON.stringify({ runCommandGuard: "no" }));
 		assert.equal(loadConfig(p).runCommandGuard, true);
 	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("config: historySync defaults true, round-trips, preserves on unrelated saves, and honors AGY_HISTORY_SYNC", () => {
+	const p = tmpConfig();
+	const prev = process.env.AGY_HISTORY_SYNC;
+	try {
+		delete process.env.AGY_HISTORY_SYNC;
+		assert.equal(loadConfig(p).historySync, true);
+		// Existing config with legacy digest: false must still get historySync: true by default.
+		fs.writeFileSync(p, JSON.stringify({ digest: false }));
+		assert.equal(loadConfig(p).historySync, true);
+		saveConfig({ historySync: false }, p);
+		assert.equal(loadConfig(p).historySync, false);
+		saveConfig({ mode: "plan" }, p);
+		assert.equal(loadConfig(p).historySync, false);
+		process.env.AGY_HISTORY_SYNC = "1";
+		assert.equal(loadConfig(p).historySync, true);
+		process.env.AGY_HISTORY_SYNC = "off";
+		assert.equal(loadConfig(p).historySync, false);
+	} finally {
+		if (prev === undefined) delete process.env.AGY_HISTORY_SYNC;
+		else process.env.AGY_HISTORY_SYNC = prev;
 		fs.rmSync(path.dirname(p), { recursive: true, force: true });
 	}
 });

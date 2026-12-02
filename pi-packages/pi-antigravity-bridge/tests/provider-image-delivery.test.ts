@@ -83,8 +83,8 @@ for (const engine of ["acp", "stream-json"] as const) {
 			user("queued", [IMG_A]), user("", [IMG_B])]);
 		assert.equal(events.some(e => e.type === "error"), false);
 		assert.equal(f.recording.requests.length, 1);
-		assert.deepEqual(f.recording.requests[0].images, engine === "acp" ? [IMG_B] : [IMG_A, IMG_B]);
-		if (engine === "stream-json") assert.match(f.recording.requests[0].prompt, /queued/);
+		assert.deepEqual(f.recording.requests[0].images, [IMG_A, IMG_B]);
+		assert.match(f.recording.requests[0].prompt, /queued/);
 	});
 
 	test(`${engine}: initial sweep groups stranded and tombstoned pixels by their own conversation, leaving unknown owners pollable`, async () => {

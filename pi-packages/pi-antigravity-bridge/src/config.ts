@@ -133,20 +133,17 @@ export interface AgyConfig {
 	/** Private instance discovery by default; legacy-global retains shared registration.
 	 *  Latched at extension load; changing it requires a restart. */
 	bridgeDiscovery: BridgeDiscovery;
-	/** Inject a delta digest of pi-side context (compaction summaries, turns
-	 *  handled by other providers or pi's own tools) into each agy prompt.
-	 *
-	 *  Default OFF. The digest changes every turn, which defeats agy's
-	 *  server-side prompt cache: every turn re-bills the full context
-	 *  (~25-30k tokens observed). With it off, prompts stay stable and the
-	 *  cache hits.
-	 *
-	 *  Enable when you mix providers in one pi session (Claude turns, pi-side
-	 *  tool runs, or a compaction that agy should know about) and you value
-	 *  agy seeing that context over the cache re-billing. Pure antigravity
-	 *  sessions gain nothing: agy already keeps its own history, and bridge
-	 *  round-trips deliver tool results through the bridge, not the digest. */
+	/** Legacy per-turn delta digest toggle (default OFF). Superseded by
+	 *  cache-safe automatic `historySync` (which uses persisted message digests
+	 *  to bootstrap fresh conversations and inject only missed foreign turns
+	 *  once without hurting prompt caching on consecutive Antigravity turns). */
 	digest: boolean;
+	/** Cache-safe automatic history continuity (default ON): bootstraps fresh
+	 *  conversations with prior Pi history (e.g. /fork, provider switch,
+	 *  session/load recovery) and injects one-shot deltas when another provider
+	 *  ran mid-session, with zero overhead on consecutive Antigravity turns.
+	 *  Env AGY_HISTORY_SYNC overrides the file. */
+	historySync: boolean;
 	/** Prepend pi's composed system prompt (pi tool guidance + the global
 	 *  agent-dir AGENTS.md and ancestor AGENTS.md/CLAUDE.md) to the FIRST
 	 *  prompt of each fresh agy conversation.
@@ -207,6 +204,7 @@ const DEFAULTS: AgyConfig = {
 	escalateLongTools: [],
 	bridgeDiscovery: "private",
 	digest: false,
+	historySync: true,
 	systemPrompt: true,
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
 	inactivityTimeoutMin: 3,
@@ -351,6 +349,13 @@ export function loadConfig(configPath: string = CONFIG_PATH): AgyConfig {
 		? ["1", "true", "on"].includes(process.env.AGY_DIGEST.toLowerCase())
 		: file.digest ?? false;
 
+	const envHistorySync = process.env.AGY_HISTORY_SYNC?.trim();
+	const historySync = envHistorySync
+		? ["1", "true", "on"].includes(envHistorySync.toLowerCase())
+		: typeof file.historySync === "boolean"
+			? file.historySync
+			: DEFAULTS.historySync;
+
 	const envSys = process.env.AGY_SYSTEM_PROMPT;
 	const systemPrompt = envSys !== undefined
 		? ["1", "true", "on"].includes(envSys.toLowerCase())
@@ -413,6 +418,7 @@ export function loadConfig(configPath: string = CONFIG_PATH): AgyConfig {
 		escalateLongTools,
 		bridgeDiscovery,
 		digest,
+		historySync,
 		systemPrompt,
 		turnTimeoutMin,
 		inactivityTimeoutMin,

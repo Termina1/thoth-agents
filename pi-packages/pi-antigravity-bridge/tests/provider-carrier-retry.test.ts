@@ -391,6 +391,7 @@ test.each([true, false])("identity-late parked inline retry (guardActive=%s) rec
 		conversationId: "inline-conversation",
 		lastStepIdx: -1,
 		lastMessageCount: 4,
+		cwd: dir,
 		runCommandGuardActive: guardActive,
 	});
 	const stagedBeforeTurn3 = fs.readdirSync(agentsRoot);

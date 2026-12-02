@@ -1,6 +1,28 @@
 import { routeCompaction } from "./compaction-routing.js";
 import { projectSystemPrompt } from "./prompt-projection.js";
 import type { BuildSystemPromptOptions } from "@earendil-works/pi-coding-agent";
+import {
+	ACP_HANDOFF_BYTES,
+	DIGEST_PREAMBLE,
+	HANDOFF_PREAMBLE,
+	HANDOFF_RESUME,
+	PROMPT_SEPARATOR,
+	STREAM_HANDOFF_BYTES,
+	blocksToText,
+	buildContextDigest,
+	checkpointIndex,
+	extractImages,
+	extractUserPrompt,
+	prepareForeignDelta,
+	prepareHandoff,
+	splitTranscriptForTurn,
+	userSuffixStart,
+	type DigestOptions,
+} from "./handoff.js";
+import { compareSessionHistory, digestMessages, nonSystemMessages } from "./message-digests.js";
+import { sessionCwdFor, summarySessionFor } from "./session-cwd.js";
+
+export { ACP_HANDOFF_BYTES, STREAM_HANDOFF_BYTES, buildContextDigest, type DigestOptions };
 // The pi provider: streamSimple(model, context, options) -> AssistantMessageEventStream.
 //
 // For each turn pi calls streamSimple. We:
@@ -81,71 +103,18 @@ function zeroUsage(): Usage {
 	};
 }
 
-/** Index of the first message in the final contiguous user suffix. */
-function userSuffixStart(messages: readonly Message[]): number {
-	let start = messages.length;
-	while (start > 0 && messages[start - 1].role === "user") start -= 1;
-	return start;
-}
-
-/**
- * Extract the final contiguous user-message suffix for both engines. Pi's
- * `convertToLlm()` turns a hidden/display-only CustomMessage into a normal
- * user message, so selecting only the last message would drop the current
- * request when that context follows it. Stop at every non-user role (notably
- * assistant/toolResult) rather than searching backward for an arbitrary user.
- * Context remains plain user text; it is not promoted to system instructions.
- */
-function extractUserPrompt(context: TranscriptContext): string | null {
-	const parts: string[] = [];
-	const start = userSuffixStart(context.messages);
-	for (let i = start; i < context.messages.length; i++) {
-		const content = context.messages[i].content;
-		const text =
-			typeof content === "string"
-				? content
-				: content
-						.filter((b): b is { type: "text"; text: string } => b.type === "text")
-						.map((b) => b.text)
-						.join("\n")
-						.trim();
-		if (text) parts.push(text);
+function safeRealpath(p: string): string {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return path.resolve(p);
 	}
-	return parts.length > 0 ? parts.join("\n\n") : null;
 }
-
-/** Images retain their engine-specific boundary: the trailing user suffix for
- *  stream-json, only the final user message for ACP. Drivers deliver them as
- *  staged-file notes (stream-json) or native image blocks (ACP). */
-function extractImages(context: TranscriptContext, engine: "stream-json" | "acp"): Array<{ data: string; mimeType: string }> {
-	const start = engine === "stream-json" ? userSuffixStart(context.messages) : context.messages.length - 1;
-	return context.messages.slice(Math.max(0, start)).flatMap(message => {
-		if (message.role !== "user" || typeof message.content === "string") return [];
-		return message.content
-			.filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image")
-			.map((b) => ({ data: b.data, mimeType: b.mimeType }));
-	});
-}
-
-// --- G1: pi-side context digest --------------------------------------------------
-//
-// agy keeps its OWN conversation history (resumed via --conversation), so it
-// already holds every turn it produced. What it lacks is pi-side context it was
-// never spawned for: pi's compaction summaries and turns handled by OTHER
-// providers (or pi's own tools). pi materializes all of that into
-// context.messages every turn (verified: session-manager.js -> convertToLlm),
-// so we build a DELTA digest from those messages and prepend it to the prompt.
-// No pi patch, no new MCP tool. See docs/PI-BRIDGE-GAPS.md (G1).
-
-const COMPACTION_MARKER = "compacted into the following summary";
 
 /** Retry projection can discard a failed attempt, but agy still holds its
  *  history and may already have performed actions with side effects. */
 const RESUME_PROMPT =
 	"[The previous attempt of this turn failed and was discarded. Check your conversation history for the last step you completed, then continue the task from there. Do not repeat completed actions.]";
-
-const DIGEST_PREAMBLE =
-	"[The following is context from the broader pi session that this Antigravity turn was not directly spawned for: compaction summaries and turns handled by other providers or pi's own tools. Your own prior turns are already in your conversation history. Use this for continuity only.]";
 
 // --- pi system prompt (G10) ----------------------------------------------------
 //
@@ -228,204 +197,7 @@ function buildPortablePrompt(
 	return [instructions, buildFullPrompt(undefined, digest, prompt)].filter(Boolean).join("\n\n---\n\n");
 }
 
-/** Flatten any message content shape (string or content-block array) to text.
- *  Drops images, thinking, and tool-call blocks. */
-function blocksToText(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter(
-			(b): b is { type: "text"; text: string } =>
-				typeof b === "object" && b !== null && (b as { type?: string }).type === "text",
-		)
-		.map((b) => b.text)
-		.join("\n");
-}
-
-/** A compaction summary arrives wrapped in pi's boilerplate prefix/suffix.
- *  Return just the summary body. */
-function stripCompactionWrapping(t: string): string {
-	const open = t.indexOf("<summary>");
-	const close = t.lastIndexOf("</summary>");
-	if (open >= 0 && close > open) return t.slice(open + "<summary>".length, close).trim();
-	return t.trim();
-}
-
-const HANDOFF_PREAMBLE = "[Pi compacted this session. This is a fresh Antigravity conversation: use the summary and retained turns below for continuity. Do not repeat completed actions.]";
 const HANDOFF_RETRY = "Antigravity compaction handoff is in progress or superseded; retry this turn.";
-const HANDOFF_RESUME = "[Continue from the supplied compaction handoff and retained tool results. Do not repeat completed actions.]";
-const HANDOFF_BYTES = 8000;
-const PROMPT_SEPARATOR = "\n\n---\n\n";
-
-function utf8Slice(text: string, budget: number, fromEnd = false): string {
-	const bytes = Buffer.from(text);
-	if (bytes.length <= budget) return text;
-	let edge = fromEnd ? bytes.length - budget : budget;
-	// A continuation byte can never start a UTF-8 code point.
-	while (edge > 0 && edge < bytes.length && (bytes[edge]! & 0xc0) === 0x80) edge += fromEnd ? 1 : -1;
-	return (fromEnd ? bytes.subarray(edge) : bytes.subarray(0, edge)).toString();
-}
-
-// Pi 1.6 convertToLlm projects compactionSummary as one user text block with
-// this exact prefix and suffix, without carrying its former role or metadata.
-const PI_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
-const PI_SUMMARY_SUFFIX = "\n</summary>";
-
-/** Match only Pi's canonical projection position against the event snapshot. */
-function checkpointIndex(messages: Message[], checkpoint?: CompactionCheckpoint): number {
-	if (!checkpoint) return -1;
-	const first = messages.findIndex(message => message.role !== "system");
-	const projected = messages[first];
-	return projected?.role === "user" && projected.timestamp === new Date(checkpoint.timestamp).getTime() &&
-		blocksToText(projected.content) === PI_SUMMARY_PREFIX + checkpoint.summary + PI_SUMMARY_SUFFIX ? first : -1;
-}
-
-function prepareHandoff(context: TranscriptContext, engine: "acp" | "stream-json", excludeToolCallIds: ReadonlySet<string>, checkpoint?: CompactionCheckpoint) {
-	const summary = checkpoint?.summary.trim();
-	const retained = context.messages.slice(checkpointIndex(context.messages, checkpoint) + 1);
-
-	const parts: string[] = [];
-	for (const message of retained.slice(0, userSuffixStart(retained))) {
-		if (message.role === "toolResult" && excludeToolCallIds.has(message.toolCallId)) continue;
-		if (message.role === "system") continue;
-		const text = blocksToText(message.content).trim();
-		if (!text) continue;
-		const label = message.role === "assistant" ? `assistant from ${message.provider}`
-			: message.role === "toolResult" ? `tool result: ${message.toolName}${message.isError ? " (error)" : ""}` : "earlier user message";
-		parts.push(`[${label}]\n${text}`);
-	}
-	const retainedContext = { ...context, messages: retained };
-	if (!summary && !parts.length) return { context: retainedContext, text: "" };
-	const lastRole = retained.at(-1)?.role;
-	const resume = (lastRole === "assistant" || lastRole === "toolResult") &&
-		!extractUserPrompt(retainedContext) && extractImages(retainedContext, engine).length === 0 ? HANDOFF_RESUME : undefined;
-	const sep = "\n\n";
-	const label = "[pi compaction summary]\n";
-	const remaining = HANDOFF_BYTES - Buffer.byteLength(HANDOFF_PREAMBLE + sep + PROMPT_SEPARATOR + (resume ?? ""));
-	const summaryPart = summary ? label + utf8Slice(summary, (parts.length ? Math.floor(remaining / 2) : remaining) - Buffer.byteLength(label)) : "";
-	const tail = utf8Slice(parts.join(sep), remaining - Buffer.byteLength(summaryPart + (summaryPart ? sep : "")), true);
-	return { context: retainedContext, resume, text: [HANDOFF_PREAMBLE, summaryPart, tail].filter(Boolean).join(sep) };
-}
-
-export interface DigestOptions {
-	/** Provider id whose assistant turns are already in agy's own DB and so
-	 *  must be skipped to avoid double-counting. Default "antigravity". */
-	ownProvider?: string;
-	/** Soft cap on the digest body (0 = unbounded). Default 8000. */
-	maxChars?: number;
-	/** Exclude the whole final contiguous user suffix instead of only the last
-	 *  message. Stream-json uses this because that suffix is sent as one prompt. */
-	excludeTrailingUserSuffix?: boolean;
-	/** Bridge results already have an ownership-scoped delivery channel. */
-	excludeToolCallIds?: ReadonlySet<string>;
-}
-
-/** Build a delta digest of pi-side context agy was not spawned for: the most
- *  recent compaction summary plus turns since the watermark that were not
- *  produced by this provider. Pure: no I/O. Exported for unit testing.
- *
- *  Delta, not replay: skip our own assistant turns (provider === ownProvider)
- *  and clamp the window to after any compaction (pre-compaction detail is
- *  either already in agy's DB or summarized by the injected summary).
- *
- *  Fidelity note: other-provider assistant turns contribute only their text
- *  blocks; tool-call and thinking blocks are dropped. The intent (which tool)
- *  is lost, but their results still surface separately as toolResult messages. */
-export function buildContextDigest(
-	messages: Message[],
-	watermark: number,
-	opts: DigestOptions = {},
-): string {
-	const own = opts.ownProvider ?? "antigravity";
-	const maxChars = opts.maxChars ?? 8000;
-	if (messages.length === 0) return "";
-
-	let summaryPart: string | null = null;
-	const deltaParts: string[] = [];
-	// Stream-json sends the entire final user suffix as the prompt. The digest
-	// must inspect only the prefix before that suffix, or a compaction summary
-	// inside the suffix would be sent once in each channel. ACP leaves this at
-	// the full transcript to preserve its legacy behavior.
-	const digestPrefixEnd = opts.excludeTrailingUserSuffix
-		? userSuffixStart(messages)
-		: messages.length;
-
-	// 1. Most-recent pre-suffix compaction summary (it is never in agy's DB,
-	//    so it is safe and high-value to inject).
-	let lastCompactionIdx = -1;
-	for (let i = digestPrefixEnd - 1; i >= 0; i--) {
-		const m = messages[i];
-		if (m.role !== "user") continue;
-		const t = blocksToText(m.content);
-		if (t.includes(COMPACTION_MARKER)) {
-			lastCompactionIdx = i;
-			summaryPart = `[pi compaction summary]\n${stripCompactionWrapping(t)}`;
-			break;
-		}
-	}
-
-	// 2. Delta since the watermark, excluding the current prompt. Stream-json
-	//    sends its entire final user suffix as the prompt, while the legacy
-	//    behavior (including ACP) excludes only the last message.
-	let start = Math.max(0, Math.floor(watermark));
-	if (lastCompactionIdx >= 0) start = Math.max(start, lastCompactionIdx + 1);
-	const end = opts.excludeTrailingUserSuffix
-		? digestPrefixEnd
-		: Math.max(0, messages.length - 1);
-	for (let i = start; i < end; i++) {
-		const m = messages[i];
-		if (m.role === "assistant") {
-			if (m.provider === own) continue; // our own turn: already in agy's DB
-			const t = blocksToText(m.content).trim();
-			if (!t) continue;
-			deltaParts.push(`[assistant turn from ${m.provider}]\n${t}`);
-		} else if (m.role === "user") {
-			const t = blocksToText(m.content);
-			if (t.includes(COMPACTION_MARKER)) continue; // injected as summaryPart
-			if (!t.trim()) continue;
-			deltaParts.push(`[earlier user message]\n${t}`);
-		} else if (m.role === "toolResult") {
-			const id = (m as { toolCallId?: string }).toolCallId;
-			if (id && opts.excludeToolCallIds?.has(id)) continue;
-			const t = blocksToText(m.content).trim();
-			deltaParts.push(
-				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${t || "(no text output)"}`,
-			);
-		}
-	}
-
-	// Assemble. The compaction summary is always kept intact (it is the
-	// canonical compressed history). The DELTA is truncated from the newest end
-	// backward when over budget: recent context matters more for continuity
-	// than older detail, so drop the oldest delta first. If even the newest
-	// single item exceeds the budget, keep its tail slice.
-	const SEP = "\n\n";
-	const MARKER = "[truncated]";
-	let delta = deltaParts.join(SEP);
-	if (maxChars > 0) {
-		const budget = Math.max(0, maxChars - (summaryPart ? summaryPart.length + SEP.length : 0));
-		if (delta.length > budget) {
-			const kept: string[] = [];
-			let used = 0;
-			for (let i = deltaParts.length - 1; i >= 0; i--) {
-				const cost = deltaParts[i].length + (kept.length > 0 ? SEP.length : 0);
-				if (used + cost > budget) break;
-				kept.unshift(deltaParts[i]);
-				used += cost;
-			}
-			if (kept.length > 0) {
-				delta = `${MARKER}\n${kept.join(SEP)}`;
-			} else {
-				const room = Math.max(0, budget - MARKER.length - 1);
-				delta = room > 0 ? `${MARKER}\n${deltaParts[deltaParts.length - 1].slice(-room)}` : "";
-			}
-		}
-	}
-
-	return [summaryPart, delta]
-		.filter((s): s is string => typeof s === "string" && s.length > 0)
-		.join(SEP);
-}
 
 /** Build a fresh AssistantMessage shell for this turn. Mutated as blocks
  *  stream; passed as `partial` with every event. */
@@ -444,7 +216,7 @@ function newAssistant(model: Model<Api>): AssistantMessage {
 
 /** Session key: prefer pi's sessionId (stable per conversation), fall back to
  *  cwd so a single pi process still resumes correctly when sessionId is absent. */
-function sessionKey(
+export function sessionKey(
 	options: SimpleStreamOptions | undefined,
 	cwd: string,
 	engine: "stream-json" | "acp",
@@ -493,9 +265,9 @@ export interface HelperConnection {
 export interface StreamSimpleDeps {
 	createHelper?: (engine: "stream-json" | "acp", signal: AbortSignal) => Promise<HelperConnection>;
 	/** Latest structured Pi prompt options for this extension's agent run. */
-	getSystemPromptOptions?: () => BuildSystemPromptOptions | undefined;
+	getSystemPromptOptions?: (assembledPrompt?: string, sessionId?: string) => BuildSystemPromptOptions | undefined;
 	/** Current Pi extension session mode; missing modes are non-interactive. */
-	getSessionMode?: () => string | undefined;
+	getSessionMode?: (sessionId?: string) => string | undefined;
 	/** Shared run_command guard state and server name for the tool-priority note. */
 	getRunCommandGuard?: () => RunCommandGuardContext;
 	/** Lazy instance startup. Returns a shutdown-generation guard checked
@@ -575,6 +347,21 @@ export interface BridgeEscalation {
 }
 
 export const POLL_TOOL_NAME = "bridge_poll_result";
+
+/** Default event-driven long-poll window for bridge_poll_result. Holds the poll
+ *  request briefly (well below agy's ~180s MCP timeout) and wakes immediately on
+ *  settlement or abort so models don't spin through dozens of 0ms poll turns. */
+export const POLL_WAIT_MS = 15_000;
+const MAX_POLL_WAIT_MS = 60_000;
+
+/** Resolve the effective bridge_poll_result long-poll window (AGY_POLL_WAIT_MS). */
+export function resolvePollWaitMs(): number {
+	const raw = process.env.AGY_POLL_WAIT_MS?.trim();
+	if (!raw) return POLL_WAIT_MS;
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed) || parsed < 0) return POLL_WAIT_MS;
+	return Math.min(MAX_POLL_WAIT_MS, Math.floor(parsed));
+}
 
 /** Default quiet period before a park escalates to a poll handle. Well under
  *  agy's ~180s request deadline; fast tools never see it. */
@@ -661,6 +448,13 @@ function captureRoundTripOwner(driver: TurnDriver): RoundTripOwner | undefined {
 export class EscalationRegistry {
 	#calls = new Map<string, Omit<PollView, "conversationId"> & { owner?: RoundTripOwner }>();
 	#claims = new Set<string>();
+	#waiters = new Map<string, Set<() => void>>();
+	#notifyWaiters(callId: string): void {
+		const waiters = this.#waiters.get(callId);
+		if (!waiters) return;
+		this.#waiters.delete(callId);
+		for (const wake of waiters) wake();
+	}
 	#trim(): void {
 		// Soft cap: only settled entries evict. Evicting a RUNNING call would
 		// strand its result (settle becomes a no-op, poll reports unknown), so
@@ -688,6 +482,7 @@ export class EscalationRegistry {
 		if (reason) e.reason = reason;
 		if (images.length > 0) e.images = images;
 		this.#trim();
+		this.#notifyWaiters(callId);
 	}
 	settleFailed(callId: string, reason: string): void {
 		const e = this.#calls.get(callId);
@@ -695,12 +490,45 @@ export class EscalationRegistry {
 		e.state = "failed";
 		e.reason = reason;
 		this.#trim();
+		this.#notifyWaiters(callId);
 	}
 	poll(callId: string): PollView | undefined {
 		const e = this.#calls.get(callId);
 		if (!e) return undefined;
 		const { owner, ...view } = e;
 		return owner ? { ...view, conversationId: owner.conversationId } : view;
+	}
+
+	/** Wait up to `maxWaitMs` for a tracked running call to settle, waking
+	 *  immediately on settleDone, settleFailed, clear, or signal abort.
+	 *  Returns immediately for unknown or already-settled calls. */
+	waitForSettle(callId: string, maxWaitMs: number, signal?: AbortSignal): Promise<void> {
+		if (maxWaitMs <= 0 || signal?.aborted) return Promise.resolve();
+		if (this.#calls.get(callId)?.state !== "running") return Promise.resolve();
+		return new Promise<void>((resolve) => {
+			let settled = false;
+			let waiters = this.#waiters.get(callId);
+			if (!waiters) {
+				waiters = new Set();
+				this.#waiters.set(callId, waiters);
+			}
+			const done = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", done);
+				const set = this.#waiters.get(callId);
+				if (set) {
+					set.delete(done);
+					if (set.size === 0) this.#waiters.delete(callId);
+				}
+				resolve();
+			};
+			const timer = setTimeout(done, maxWaitMs);
+			timer.unref?.();
+			waiters.add(done);
+			signal?.addEventListener("abort", done, { once: true });
+		});
 	}
 
 	/** Commit delivery through a terminal poll answer or a dispatched late
@@ -751,6 +579,10 @@ export class EscalationRegistry {
 		const ids = [...this.#calls.keys()];
 		this.#calls.clear();
 		this.#claims.clear();
+		for (const waiters of [...this.#waiters.values()]) {
+			for (const wake of waiters) wake();
+		}
+		this.#waiters.clear();
 		return ids;
 	}
 }
@@ -762,7 +594,7 @@ export function formatEscalatedAck(e: BridgeEscalation): BridgeCallResultShape {
 				type: "text",
 				text: [
 					`STILL RUNNING: the pi tool "${e.name}" has not finished yet.`,
-					`Call ${POLL_TOOL_NAME} with callId "${e.callId}" to get the result. Poll again if it still reports running; you may do other work between polls.`,
+					`Call ${POLL_TOOL_NAME} with callId "${e.callId}" to get the result. Each poll waits briefly for completion before reporting running; poll again if it still reports running, or do other work between polls.`,
 					"Do NOT end your turn while this call is unresolved: keep polling until it reports done or failed. Ending the turn strands the result.",
 				].join("\n"),
 			},
@@ -863,6 +695,9 @@ export class ToolRoundTrips {
 	// Keep only ownership stamps for the extension lifetime, independently of
 	// poll eviction. Pi can project retained results long after a poll expires.
 	#escalatedOrigins = new Map<string, BindingOrigin>();
+	// Track escalated calls that were actually delivered (polled or redelivered)
+	// before a compaction so retained turns never lose completed tool results.
+	#deliveredEscalations = new Set<string>();
 	#escalateAfterMs: number | ((name: string) => number);
 	#replayTtlMs: number;
 	#replayEpoch = 0;
@@ -891,6 +726,10 @@ export class ToolRoundTrips {
 
 	get pendingIds(): string[] {
 		return [...this.#pending.keys()];
+	}
+
+	pendingKind(callId: string): "bridge" | "rt" | "approval" | undefined {
+		return this.#pending.get(callId)?.kind;
 	}
 
 	/** Live bridge parks for this underlying turn, including queued activities. */
@@ -1012,9 +851,66 @@ export class ToolRoundTrips {
 		return this.#escalations.poll(callId);
 	}
 
+	/** Event-driven long-poll for bridge_poll_result: waits up to `maxWaitMs`
+	 *  when `callId` is currently running in this registry, waking immediately
+	 *  when the call settles or `signal` aborts. Leaves `poll()` pure/sync. */
+	async waitForPoll(callId: string, maxWaitMs: number, signal?: AbortSignal): Promise<PollView | undefined> {
+		const initial = this.poll(callId);
+		if (initial?.state !== "running" || maxWaitMs <= 0 || signal?.aborted) return initial;
+		await this.#escalations.waitForSettle(callId, maxWaitMs, signal);
+		return this.poll(callId);
+	}
+
 	/** Commit a terminal poll answer or dispatched late prompt; poll() stays pure. */
 	markDelivered(callId: string): boolean {
-		return this.#escalations.markDelivered(callId);
+		const ok = this.#escalations.markDelivered(callId);
+		if (ok) {
+			this.#deliveredEscalations.add(callId);
+			if (this.#deliveredEscalations.size > 512) {
+				const oldest = this.#deliveredEscalations.keys().next().value;
+				if (oldest !== undefined) this.#deliveredEscalations.delete(oldest);
+			}
+		}
+		return ok;
+	}
+
+	/** True when an escalated call's result was already delivered to the model. */
+	isEscalationDelivered(callId: string): boolean {
+		return this.#deliveredEscalations.has(callId) || this.#escalations.poll(callId)?.delivered === true;
+	}
+
+	/** Discard pending non-escalated parks and replay markers owned by an older
+	 *  generation of a rotated session (compaction or /tree). Never touches other
+	 *  sessions or already-escalated poll entries, and leaves no dead tombstones. */
+	discardRotatedSession(key: string, currentGeneration: number, reason: string): boolean {
+		let discardedActive = false;
+		const activeOutcome = this.#getDriver().activeHandle?.outcome;
+		for (const [id, entry] of [...this.#pending.entries()]) {
+			const origin = entry.owner && originOf(entry.owner.handle);
+			if (!origin || origin.key !== key || origin.generation >= currentGeneration) continue;
+			if (entry.kind === "bridge" && entry.escalated) continue;
+			if (entry.owner?.handle.outcome === activeOutcome) discardedActive = true;
+			if (entry.kind === "approval") {
+				this.#failApproval(id, reason, "shutdown");
+				continue;
+			}
+			this.#pending.delete(id);
+			clearTimeout(entry.timer);
+			if (entry.escalateTimer) clearTimeout(entry.escalateTimer);
+			if (entry.onAbort && entry.signal) entry.signal.removeEventListener("abort", entry.onAbort);
+			if (entry.kind === "bridge") {
+				entry.reject?.(new Error(reason));
+				this.#kickOwner(entry);
+			}
+			this.#log("round-trip-discarded", { callId: id, name: entry.name, reason });
+		}
+		for (const [turnId, turn] of [...this.#replayTurns.entries()]) {
+			const origin = originOf(turn.handle);
+			if (origin && origin.key === key && origin.generation < currentGeneration) {
+				this.#dropReplay(turnId);
+			}
+		}
+		return discardedActive;
 	}
 
 	/** Single-use claim of a settled-but-undelivered escalated result (the
@@ -1490,8 +1386,15 @@ export function consumeActivity(
 			}
 			return "continue";
 		case "usage":
-			toPiUsage(activity.usage, partial.usage, partial.model, feats.log, feats.contextWindow,
-				feats.engine === "acp" ? activity.observedOccupancy : undefined);
+			toPiUsage(
+				activity.usage,
+				partial.usage,
+				partial.model,
+				feats.log,
+				feats.contextWindow,
+				feats.engine === "acp" ? activity.observedOccupancy : undefined,
+				feats.engine === "acp",
+			);
 			return "continue";
 		case "tool_start":
 			// Transient status while Antigravity executes; no Pi tool call or
@@ -1724,13 +1627,14 @@ async function runTurnDriver(
 	const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
 
 	let handle: TurnHandle | undefined;
-	let handoff: { origin: BindingOrigin; claim: symbol; text: string; resume?: string } | undefined;
+	let handoff: { origin: BindingOrigin; claim: symbol; text: string; resume?: string; priors: Message[] } | undefined;
 	let startupTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS;
 	const replayEpoch = deps.roundTrips.replayEpoch;
 	try {
-		const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
+		const sessionId = (options as { sessionId?: string } | undefined)?.sessionId;
+		const cwd = (options as { cwd?: string } | undefined)?.cwd ?? sessionCwdFor(sessionId);
 		const key = sessionKey(options, cwd, deps.engine);
-		const { binding: existing, origin } = store.select(key);
+		let { binding: existing, origin } = store.select(key);
 		const messageCount = context.messages.length;
 		const config = loadConfig();
 		startupTimeoutMs = config.startupTimeoutMs;
@@ -1742,6 +1646,9 @@ async function runTurnDriver(
 		for (const message of context.messages) {
 			if (message.role !== "toolResult") continue;
 			const id = message.toolCallId;
+			// Already-delivered escalated tool calls belong to completed retained
+			// turns and must stay visible in compaction/session handoffs.
+			if (deps.roundTrips.isEscalationDelivered(id)) continue;
 			const owner = deps.roundTrips.escalationOrigin(id);
 			if (deps.roundTrips.poll(id) || (owner && !store.isCurrent(owner))) ownedResultIds.add(id);
 		}
@@ -1820,13 +1727,17 @@ async function runTurnDriver(
 			action === "ordinary-bound-suppress-checkpoint" && committed ? committed.checkpoint : discarded);
 		let promptContext = suppressedIndex < 0 ? context
 			: { ...context, messages: context.messages.filter((_, index) => index !== suppressedIndex) };
-		const forceFresh = action === "claim-fresh-handoff";
+		const allNonSystem = nonSystemMessages(context.messages);
+		const split = splitTranscriptForTurn(allNonSystem);
+		let forceFresh = action === "claim-fresh-handoff";
 		if (forceFresh) {
-			const prepared = prepareHandoff(context, deps.engine, ownedResultIds, armedCheckpoint);
+			const prepared = prepareHandoff(context, deps.engine, ownedResultIds, armedCheckpoint, {
+				allowCanonicalFallback: !armedCheckpoint,
+			});
 			const claim = store.claimHandoff(origin)!;
 			promptContext = prepared.context;
 			if (prepared.text) {
-				handoff = { origin, claim, text: prepared.text, resume: prepared.resume };
+				handoff = { origin, claim, text: prepared.text, resume: prepared.resume, priors: split.priors };
 			} else store.resolveHandoff(origin, claim, true);
 		}
 
@@ -1835,13 +1746,40 @@ async function runTurnDriver(
 		const escalatedNames = resultIds
 			.map(id => deps.roundTrips.poll(id)?.name)
 			.filter((n): n is string => Boolean(n));
+		// Mid-turn user steering arrived while a bridge tool was running: deliver
+		// it alongside the last bridge tool result (never on approval/replay tools).
+		let hadUndeliveredSteer = false;
+		let steerBridgeTarget: string | undefined;
+		let steerText: string | null = null;
+		let steerImages: Array<{ data: string; mimeType: string }> = [];
+		if (isContinuation && context.messages.at(-1)?.role === "user") {
+			steerText = extractUserPrompt(context);
+			steerImages = extractImages(context);
+			if (steerText || steerImages.length > 0) {
+				for (let i = results.length - 1; i >= 0; i--) {
+					if (deps.roundTrips.pendingKind(results[i]!.toolCallId) === "bridge") {
+						steerBridgeTarget = results[i]!.toolCallId;
+						break;
+					}
+				}
+				if (!steerBridgeTarget) hadUndeliveredSteer = true;
+			}
+		}
 		// Images ride tool results on BOTH engines (ACP probe 2026-09-05;
 		// stream-json probe 2026-09-07: the CLI's MCP client delivers tool-result
 		// image content to the model — two-tone PNG named from the result alone,
 		// no decoders in the frame trail). Recovered results instead carry their
 		// images on the new driver request (ACP native blocks, stream-json files).
-		for (const r of results)
-			deps.roundTrips.resolve(r.toolCallId, r.text, r.isError, r.images);
+		for (const r of results) {
+			if (steerBridgeTarget && r.toolCallId === steerBridgeTarget) {
+				const steeredText = steerText
+					? `${r.text ? `${r.text}\n\n` : ""}[User steering message received while tool was executing]\n${steerText}`
+					: r.text;
+				deps.roundTrips.resolve(r.toolCallId, steeredText, r.isError, [...r.images, ...steerImages]);
+			} else {
+				deps.roundTrips.resolve(r.toolCallId, r.text, r.isError, r.images);
+			}
+		}
 
 		// Late delivery: a toolResult whose park already failed (the abort/timeout
 		// path failed the park while the pi tool kept running). The work is done,
@@ -1867,8 +1805,8 @@ async function runTurnDriver(
 			return;
 		}
 
-		const userPrompt = extractUserPrompt(promptContext);
-		const images = extractImages(promptContext, deps.engine);
+		let userPrompt = extractUserPrompt(promptContext);
+		let images = extractImages(promptContext);
 		const lastRole = promptContext.messages.at(-1)?.role;
 		// Retry shape and carrier availability are separate: a genuine tail
 		// must reach normal resume/error handling even when no binding exists.
@@ -2046,16 +1984,19 @@ async function runTurnDriver(
 			return owningOrigin.key === key && store.isCurrent(origin) && store.isCurrent(owningOrigin) &&
 				(!handle || !unboundHandoffTurns.has(handle.outcome));
 		};
-		const assertHandoff = handoff ? () => {
-			if (!handoff || !store.ownsHandoff(handoff.origin, handoff.claim)) throw new Error(HANDOFF_RETRY);
-		} : undefined;
-		const resolveHandoff = (conversationId: string | undefined): void => {
+		const assertHandoff = (): void => {
+			if (!handoff) return;
+			if (!store.ownsHandoff(handoff.origin, handoff.claim)) throw new Error(HANDOFF_RETRY);
+		};
+		const resolveHandoff = (conversationId: string | undefined, includeCurrentTurn = true): void => {
 			if (!handoff || !handle || !store.ownsHandoff(handoff.origin, handoff.claim)) return;
 			if (conversationId) {
 				const dispatch = handleDispatches.get(handle.outcome);
 				if (dispatch) dispatch.publishedConversation = conversationId;
+				const digests = includeCurrentTurn ? digestMessages(context.messages) : digestMessages(handoff.priors);
 				store.set(handoff.origin.key, {
 					conversationId, lastStepIdx: -1, lastMessageCount: messageCount,
+					digests, priorCount: handoff.priors.length, cwd,
 					...(deliveredGuardActive !== undefined ? { runCommandGuardActive: deliveredGuardActive } : {}),
 				});
 				if (stagedAgentName) stagedAgentByConversation.set(conversationId, stagedAgentName);
@@ -2063,7 +2004,9 @@ async function runTurnDriver(
 			}
 			store.resolveHandoff(handoff.origin, handoff.claim, Boolean(conversationId), conversationId);
 		};
-		const commitHandoffPark = handoff ? () => resolveHandoff(handle?.conversationId) : undefined;
+		const commitHandoffPark = (): void => {
+			if (handoff) resolveHandoff(handle?.conversationId, true);
+		};
 		const commitParkedTurn = (): void => {
 			const conversationId = handle?.conversationId;
 			if (handoff || isContinuation || !conversationId || !canMutateBinding()) return;
@@ -2072,6 +2015,9 @@ async function runTurnDriver(
 					conversationId,
 					lastStepIdx: -1,
 					lastMessageCount: messageCount,
+					digests: digestMessages(context.messages),
+					priorCount: split.priors.length,
+					cwd,
 					...(deliveredGuardActive !== undefined ? { runCommandGuardActive: deliveredGuardActive } : {}),
 				});
 				if (stagedAgentName) stagedAgentByConversation.set(conversationId, stagedAgentName);
@@ -2106,6 +2052,85 @@ async function runTurnDriver(
 			}
 			handle = active;
 		} else {
+			// Orphaned tool result after user abort: settle cleanly without spawning
+			// a new agy turn or surfacing a spurious "aborted before start" error
+			// (lesson from pi-claude-bridge).
+			if (!userPrompt && images.length === 0 && lastRole === "toolResult" && options?.signal?.aborted) {
+				finalize(stream, blocks, "stop");
+				return;
+			}
+			// Declarative history sync (lesson from pi-claude-bridge): detect
+			// compaction/tree/rewind divergence, cwd changes, missed foreign-provider
+			// turns, or fresh-session bootstrap from context.messages + persisted digests.
+			let oneShotContext: string | undefined;
+			const hasNewUserTurn = Boolean(userPrompt || images.length > 0);
+			if (!handoff && existing?.conversationId && hasNewUserTurn) {
+				const cwdChanged = Boolean(existing.cwd && safeRealpath(existing.cwd) !== safeRealpath(cwd));
+				const syncStatus = existing.digests
+					? compareSessionHistory(allNonSystem, split.suffixStart, existing.digests, existing.priorCount, model.provider)
+					: split.canonicalCompactionSummary !== undefined
+						? ({ kind: "diverged", commonPrefix: 0 } as const)
+						: ({ kind: "legacy" } as const);
+				if (cwdChanged || syncStatus.kind === "diverged") {
+					const canonicalCheckpoint = split.canonicalCompactionSummary !== undefined
+						? { summary: split.canonicalCompactionSummary, timestamp: new Date(allNonSystem[0]!.timestamp).toISOString() }
+						: undefined;
+					deps.log?.("declarative-rotation", { reason: cwdChanged ? "cwd-changed" : "history-diverged", key }, "info");
+					const previous = store.rotate(key, canonicalCheckpoint);
+					if (previous) stagedAgentByConversation.delete(previous.conversationId);
+					deps.roundTrips.discardRotatedSession(
+						key,
+						store.generation(key),
+						cwdChanged ? "Session cwd changed; stale parked turn discarded" : "Session history diverged; stale parked turn discarded",
+					);
+					const rotated = store.select(key);
+					existing = rotated.binding;
+					origin = rotated.origin;
+					forceFresh = true;
+					const prepared = prepareHandoff(context, deps.engine, ownedResultIds, canonicalCheckpoint, {
+						allowCanonicalFallback: !canonicalCheckpoint,
+					});
+					const claim = store.claimHandoff(origin)!;
+					promptContext = prepared.context;
+					userPrompt = extractUserPrompt(promptContext);
+					images = extractImages(promptContext);
+					if (prepared.text) {
+						handoff = { origin, claim, text: prepared.text, resume: prepared.resume, priors: split.priors };
+					} else {
+						store.resolveHandoff(origin, claim, true);
+					}
+				} else if (syncStatus.kind === "foreign-delta") {
+					if ((config.historySync || config.digest) && (userPrompt || images.length > 0)) {
+						oneShotContext = prepareForeignDelta(
+							split.priors.slice(syncStatus.fromIndex),
+							deps.engine,
+							ownedResultIds,
+							model.provider,
+						) || undefined;
+					}
+				}
+			}
+			// Fresh conversation with prior Pi history (e.g. /compact + /reload,
+			// /fork, mid-session provider switch, or session/load recovery): send
+			// one-shot context once on Turn 1 without hurting Turn 2+ prompt caching.
+			if (
+				!handoff &&
+				!existing?.conversationId &&
+				!store.wasEmptyHandoffDiscarded(origin) &&
+				split.priors.length > 0 &&
+				(userPrompt || images.length > 0) &&
+				(split.canonicalCompactionSummary !== undefined || config.historySync || config.digest)
+			) {
+				const prepared = prepareHandoff(promptContext, deps.engine, ownedResultIds, undefined, {
+					allowCanonicalFallback: true,
+				});
+				if (prepared.text) {
+					promptContext = prepared.context;
+					userPrompt = extractUserPrompt(promptContext);
+					images = extractImages(promptContext);
+					oneShotContext = prepared.text;
+				}
+			}
 			// A retry-dropped tail can resume only its bound conversation. A sweep
 			// delivering to a different known owner must not suppress it. Unknown
 			// owners still block prompting: a retry must not steal their result.
@@ -2131,35 +2156,27 @@ async function runTurnDriver(
 			}
 			const originalWatermark = existing?.lastMessageCount ?? 0;
 			const watermark = suppressedIndex >= 0 && suppressedIndex < originalWatermark ? originalWatermark - 1 : originalWatermark;
-			// Synthetic resumes use agy's own history, not a stale pi-side digest.
-			// Recovery prompts dispatch separately in their owning conversations.
-			// Normal stream-json digests exclude the user suffix; ACP keeps its
-			// legacy last-message behavior.
-			const digest = !handoff && config.digest && !resume
+			// Legacy watermark digest applies only for pre-upgrade bindings that lack
+			// persisted digests when config.digest is explicitly enabled.
+			const digest = !handoff && !oneShotContext && !existing?.digests && config.digest && !resume
 					? buildContextDigest(
 							promptContext.messages,
 							watermark,
-							{ excludeTrailingUserSuffix: deps.engine === "stream-json", excludeToolCallIds: ownedResultIds },
+							{ excludeTrailingUserSuffix: true, excludeToolCallIds: ownedResultIds },
 						)
 					: "";
-			// G1 delivery per engine. stream-json: digest rides inline in the prompt
+			const framedContext = handoff?.text ?? oneShotContext;
+			// G1 delivery per engine. stream-json: context rides inline in the prompt
 			// (the CLI has no context channel). ACP: the server advertises
-			// `embeddedContext`, so the digest ships as a native resource block
-			// instead of prompt text (plan phase 3). The preamble framing goes INTO
-			// the block: an unlabeled blob of other-agent turns is a mild injection
-			// surface, and the model needs the use-for-continuity-only instruction.
-			// The uri is suffixed per turn so a deduping server cannot serve stale
-			// content on turn 2+.
-			const embeddedDigest = deps.engine === "acp" ? handoff?.text ?? (digest ? `${DIGEST_PREAMBLE}\n\n${digest}` : undefined) : undefined;
+			// `embeddedContext`, so handoffs/deltas ship as a native resource block
+			// instead of prompt text. The uri is suffixed per turn so a deduping
+			// server cannot serve stale content on turn 2+.
+			const embeddedDigest = deps.engine === "acp"
+				? framedContext ?? (digest ? `${DIGEST_PREAMBLE}\n\n${digest}` : undefined)
+				: undefined;
 			// G10, fresh conversations only (bound conversations ride agy's own
 			// history; re-sending would bloat every prompt and bust the cache).
-			// stream-json delivery is a staged agent file, NOT prompt text: agy's
-			// stream-json path silently drops any turn past a ~25KB input cap and
-			// the dropped turn leaves the conversation permanently unresponsive
-			// (issue #2, probed 2026-09-30), and the block routinely crossed it.
-			// ACP keeps the inline block (JSON-RPC transport; --agent is a CLI
-			// feature). A user-configured agent always wins: never clobber it.
-			const mode = deps.getSessionMode?.();
+			const mode = deps.getSessionMode?.(sessionId);
 			const gateOpen = config.systemPrompt && !existing?.conversationId;
 			const rawSysPrompt = gateOpen ? getCurrentSystemPrompt(context.messages) || undefined : undefined;
 			const canRefreshGuard = Boolean(existing?.conversationId && config.systemPrompt && deps.getRunCommandGuard);
@@ -2190,7 +2207,7 @@ async function runTurnDriver(
 				: undefined;
 			const effectiveSysPrompt = rawSysPrompt ?? refreshSysPrompt;
 			const projected = effectiveSysPrompt && deps.engine !== "acp"
-				? projectSystemPrompt(effectiveSysPrompt, deps.getSystemPromptOptions?.())
+				? projectSystemPrompt(effectiveSysPrompt, deps.getSystemPromptOptions?.(effectiveSysPrompt, sessionId))
 				: effectiveSysPrompt;
 			let sysPrompt = rawSysPrompt ? projected : undefined;
 			let inlineGuardNote: string | undefined;
@@ -2236,8 +2253,8 @@ async function runTurnDriver(
 			} else if (needsGuardRefresh) {
 				inlineGuardNote = toolPriorityNote(mode, guard);
 			}
-			const currentPrompt = handoff && deps.engine === "stream-json"
-				? [handoff.text, prompt].filter(Boolean).join(PROMPT_SEPARATOR) : prompt ?? "";
+			const currentPrompt = framedContext && deps.engine === "stream-json"
+				? [framedContext, prompt].filter(Boolean).join(PROMPT_SEPARATOR) : prompt ?? "";
 			const basePrompt = deps.engine === "acp"
 				? buildFullPrompt(sysPrompt, embeddedDigest ? "" : digest, prompt ?? "", mode, guard)
 				: buildPortablePrompt(sysPrompt, digest, currentPrompt, mode, guard);
@@ -2248,7 +2265,7 @@ async function runTurnDriver(
 				inlineRetryRequest = {
 					conversationId: null,
 					prompt: buildPortablePrompt(projected, digest, currentPrompt, mode, guard),
-					assertPromptCurrent: assertHandoff,
+					assertPromptCurrent: handoff ? assertHandoff : undefined,
 					forceFresh,
 					images: images.length > 0 ? images : undefined,
 				};
@@ -2257,7 +2274,7 @@ async function runTurnDriver(
 				handle = await startTurn({
 					conversationId: existing?.conversationId ?? null,
 					prompt: fullPrompt,
-					assertPromptCurrent: assertHandoff,
+					assertPromptCurrent: handoff ? assertHandoff : undefined,
 					forceFresh,
 					images: images.length > 0 ? images : undefined,
 					agent,
@@ -2388,7 +2405,7 @@ async function runTurnDriver(
 			// run() only publishes after the carrier acknowledges the prompt write.
 			const delivered = outcome.status !== "UNKNOWN" && !outcome.unrecognizedResult &&
 				!outcome.aborted && !options?.signal?.aborted && outcome.modelOutputSeen === true;
-			resolveHandoff(delivered ? handle.conversationId ?? outcome.conversationId : undefined);
+			resolveHandoff(delivered ? handle.conversationId ?? outcome.conversationId : undefined, outcome.status === "OK");
 		}
 		if (!handoff && outcome.conversationId && canMutateBinding()) {
 			// A different id than the stored one means the driver recreated the
@@ -2408,10 +2425,18 @@ async function runTurnDriver(
 				const persistedGuardActive = deliveredGuardActive ?? turnMeta?.deliveredGuardActive ?? existing?.runCommandGuardActive;
 				const finalStagedAgent = stagedAgentName ?? turnMeta?.stagedAgentName;
 				const finalClearStaged = clearStagedAgent || turnMeta?.clearStagedAgent;
+				const persistedMessages = hadUndeliveredSteer
+					? allNonSystem.slice(0, userSuffixStart(allNonSystem))
+					: allNonSystem;
+				const nextDigests = digestMessages(persistedMessages);
+				const nextPriorCount = Math.min(split.priors.length, nextDigests.length);
 				store.set(key, {
 					conversationId: outcome.conversationId,
 					lastStepIdx: -1,
 					lastMessageCount: messageCount,
+					...(nextDigests ? { digests: nextDigests } : {}),
+					...(nextPriorCount !== undefined ? { priorCount: nextPriorCount } : {}),
+					cwd,
 					...(persistedGuardActive !== undefined ? { runCommandGuardActive: persistedGuardActive } : {}),
 				});
 				if (finalStagedAgent) stagedAgentByConversation.set(outcome.conversationId, finalStagedAgent);
@@ -2483,14 +2508,15 @@ async function runHelper(
 			}
 			connection = owned;
 			const entry = deps.entries.find(e => e.id === model.id);
-			const cwd = (options as { cwd?: string }).cwd ?? process.cwd();
+			const summarySid = summarySessionFor(options.signal) ?? (options as { sessionId?: string }).sessionId;
+			const cwd = (options as { cwd?: string }).cwd ?? sessionCwdFor(summarySid);
 			const prompt = [getCurrentSystemPrompt(context.messages), extractUserPrompt(context)].filter(Boolean).join("\n\n---\n\n");
 			const assertCurrent = () => { signal.throwIfAborted(); assertReady?.(); };
 			const handle = await owned.driver.run({
 				assertCurrent, assertPromptCurrent: assertCurrent,
 				cwd, model: entry?.full ?? model.id, mode: config.mode,
 				effort: entry?.efforts?.length ? toAgyEffort(options.reasoning, entry.efforts) : undefined,
-				skipPermissions: false, conversationId: null, prompt, images: extractImages(context, engine),
+				skipPermissions: false, conversationId: null, prompt, images: extractImages(context),
 				timeoutMin: deadline / 60_000, inactivityMin: config.inactivityTimeoutMin,
 				startupTimeoutMs: startup, queueTimeoutMs: startup, signal,
 			});

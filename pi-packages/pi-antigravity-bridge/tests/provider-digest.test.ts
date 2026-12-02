@@ -13,7 +13,14 @@ import { test, vi } from "vitest";
 import { normalizeContext, type Api, type Model, type Message, type Usage } from "@earendil-works/pi-ai";
 import type { DriverActivity, DriverTurnRequest, TurnDriver, TurnOutcome } from "../src/driver-types.js";
 import { SessionStore } from "../src/sessions.js";
-import { buildContextDigest, createStreamSimple, rotateAgySession, ToolRoundTrips } from "../src/provider.js";
+import {
+	ACP_HANDOFF_BYTES,
+	STREAM_HANDOFF_BYTES,
+	buildContextDigest,
+	createStreamSimple,
+	rotateAgySession,
+	ToolRoundTrips,
+} from "../src/provider.js";
 
 // pi wraps compaction summaries with this boilerplate (core/messages.js).
 const COMP_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
@@ -279,15 +286,17 @@ for (const engine of ["stream-json", "acp"] as const) {
 
 for (const engine of ["stream-json", "acp"] as const) {
 	test(`${engine} budgets multibyte handoff bytes including framing`, async () => {
-		const h = compactionHarness(engine, worked, undefined, "summary-prefix-" + "🍍".repeat(3000));
+		const budget = engine === "acp" ? ACP_HANDOFF_BYTES : STREAM_HANDOFF_BYTES;
+		const repeats = engine === "acp" ? 60_000 : 3_000;
+		const h = compactionHarness(engine, worked, undefined, "summary-prefix-" + "🍍".repeat(repeats));
 		try {
-			const response = await h.run([compaction("summary-prefix-" + "🍍".repeat(3000)),
-				asst("antigravity", "🌱".repeat(3000) + "most recent tail"), user("fresh input")]);
+			const response = await h.run([compaction("summary-prefix-" + "🍍".repeat(repeats)),
+				asst("antigravity", "🌱".repeat(repeats) + "most recent tail"), user("fresh input")]);
 			assert.equal(response.stopReason, "stop");
 			const request = h.requests[0];
 			const wire = engine === "acp" ? request.contextBlock!.text : request.prompt;
 			const suffix = "fresh input";
-			assert.ok(Buffer.byteLength(engine === "acp" ? wire : wire.slice(0, -suffix.length)) <= 8000);
+			assert.ok(Buffer.byteLength(engine === "acp" ? wire : wire.slice(0, -suffix.length)) <= budget);
 			assert.match(wire, /summary-prefix-/);
 			assert.match(wire, /most recent tail/);
 			assert.doesNotMatch(wire, /�/);
@@ -342,15 +351,17 @@ test.each(["stream-json", "acp"] as const)("%s fresh input carrying a retained r
 	} finally { release(); h.cleanup(); }
 }, 2500);
 
-test.each(["stream-json", "acp"] as const)("%s saturated synthetic-resume handoff fits 8000 UTF-8 bytes across prompt and context", async engine => {
-	const h = compactionHarness(engine, worked, undefined, "start of summary " + "🍍".repeat(3000));
+test.each(["stream-json", "acp"] as const)("%s saturated synthetic-resume handoff fits engine UTF-8 budget across prompt and context", async engine => {
+	const budget = engine === "acp" ? ACP_HANDOFF_BYTES : STREAM_HANDOFF_BYTES;
+	const repeats = engine === "acp" ? 60_000 : 3_000;
+	const h = compactionHarness(engine, worked, undefined, "start of summary " + "🍍".repeat(repeats));
 	try {
-		const response = await h.run([compaction("start of summary " + "🍍".repeat(3000)),
-			asst("antigravity", "🌱".repeat(3000) + "latest tail")]);
+		const response = await h.run([compaction("start of summary " + "🍍".repeat(repeats)),
+			asst("antigravity", "🌱".repeat(repeats) + "latest tail")]);
 		assert.equal(response.stopReason, "stop");
 		const { prompt, contextBlock } = h.requests[0];
 		const wire = `${contextBlock?.text ?? ""}${prompt}`;
-		assert.ok(Buffer.byteLength(wire) <= 8000, `handoff is ${Buffer.byteLength(wire)} bytes`);
+		assert.ok(Buffer.byteLength(wire) <= budget, `handoff is ${Buffer.byteLength(wire)} bytes (budget ${budget})`);
 		assert.match(wire, /start of summary/);
 		assert.match(wire, /latest tail/);
 		assert.match(prompt, /continue/i);

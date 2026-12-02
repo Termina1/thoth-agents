@@ -33,6 +33,15 @@ export interface AgySession {
 	 *  last delivered to this conversation. Undefined for legacy bindings or
 	 *  turns where no system-prompt / guard instructions were delivered. */
 	runCommandGuardActive?: boolean;
+	/** SHA-256 content digests of non-system Pi messages already represented in
+	 *  this agy conversation (for declarative history sync across restarts,
+	 *  compactions, /tree navigation, and mixed-provider turns). */
+	digests?: string[];
+	/** Number of leading prior messages (excluding the current user suffix)
+	 *  present when `digests` was recorded. */
+	priorCount?: number;
+	/** Session working directory bound to this agy conversation. */
+	cwd?: string;
 }
 
 export interface CompactionCheckpoint {
@@ -63,11 +72,26 @@ function narrowStoreMap(parsed: unknown): StoreMap {
 		const idx = (value as { lastStepIdx?: unknown }).lastStepIdx;
 		const mc = (value as { lastMessageCount?: unknown }).lastMessageCount;
 		const guardActive = (value as { runCommandGuardActive?: unknown }).runCommandGuardActive;
+		const rawDigests = (value as { digests?: unknown }).digests;
+		const digests =
+			Array.isArray(rawDigests) && rawDigests.every((d): d is string => typeof d === "string")
+				? rawDigests
+				: undefined;
+		const rawPriorCount = (value as { priorCount?: unknown }).priorCount;
+		const priorCount =
+			typeof rawPriorCount === "number" && Number.isInteger(rawPriorCount) && rawPriorCount >= 0
+				? rawPriorCount
+				: undefined;
+		const rawCwd = (value as { cwd?: unknown }).cwd;
+		const cwd = typeof rawCwd === "string" && rawCwd.length > 0 ? rawCwd : undefined;
 		clean[key] = {
 			conversationId,
 			lastStepIdx: typeof idx === "number" && Number.isFinite(idx) ? idx : -1,
 			lastMessageCount: typeof mc === "number" && Number.isFinite(mc) ? mc : 0,
 			...(typeof guardActive === "boolean" ? { runCommandGuardActive: guardActive } : {}),
+			...(digests ? { digests } : {}),
+			...(priorCount !== undefined ? { priorCount } : {}),
+			...(cwd ? { cwd } : {}),
 		};
 	}
 	return clean;
@@ -83,7 +107,7 @@ function narrowStoreMap(parsed: unknown): StoreMap {
 export class SessionStore {
 	private readonly path: string;
 	private cache: StoreMap = {};
-	private readonly rotations = new Map<string, { generation: number; handoff?: true | symbol; checkpoint?: CompactionCheckpoint; committedConversationId?: string }>();
+	private readonly rotations = new Map<string, { generation: number; handoff?: true | symbol; checkpoint?: CompactionCheckpoint; committedConversationId?: string; emptyDiscarded?: true }>();
 	private readonly dirty = new Set<string>();
 	private readonly removed = new Set<string>();
 	private writeChain: Promise<void> = Promise.resolve();
@@ -111,7 +135,19 @@ export class SessionStore {
 			lastStepIdx: s.lastStepIdx ?? -1,
 			lastMessageCount: s.lastMessageCount ?? 0,
 			...(typeof s.runCommandGuardActive === "boolean" ? { runCommandGuardActive: s.runCommandGuardActive } : {}),
+			...(s.digests ? { digests: [...s.digests] } : {}),
+			...(s.priorCount !== undefined ? { priorCount: s.priorCount } : {}),
+			...(s.cwd ? { cwd: s.cwd } : {}),
 		};
+	}
+
+	generation(key: string): number {
+		return this.rotations.get(key)?.generation ?? 0;
+	}
+
+	/** Await any queued atomic disk writes (used on session_shutdown before /reload). */
+	flush(): Promise<void> {
+		return this.writeChain;
 	}
 
 	select(key: string): { binding: AgySession | null; origin: BindingOrigin } {
@@ -138,6 +174,12 @@ export class SessionStore {
 			? rotation?.checkpoint : undefined;
 	}
 
+	/** True when this rotation explicitly discarded an empty handoff (so unbound
+	 *  canonical-compaction recovery does not re-inject a stale checkpoint). */
+	wasEmptyHandoffDiscarded(origin: BindingOrigin): boolean {
+		return Boolean(this.isCurrent(origin) && this.rotations.get(origin.key)?.emptyDiscarded);
+	}
+
 	committedHandoff(origin: BindingOrigin, conversationId: string): { checkpoint?: CompactionCheckpoint } | undefined {
 		const rotation = this.isCurrent(origin) ? this.rotations.get(origin.key) : undefined;
 		return rotation?.committedConversationId === conversationId ? rotation : undefined;
@@ -158,7 +200,10 @@ export class SessionStore {
 		if (!this.ownsHandoff(origin, claim)) return;
 		const rotation = this.rotations.get(origin.key)!;
 		rotation.handoff = delivered ? undefined : true;
-		if (delivered) rotation.committedConversationId = conversationId;
+		if (delivered) {
+			rotation.committedConversationId = conversationId;
+			if (!conversationId) rotation.emptyDiscarded = true;
+		}
 	}
 
 	rotate(key: string, checkpoint?: CompactionCheckpoint): AgySession | null {

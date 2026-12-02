@@ -116,24 +116,39 @@ export function toPiUsage(
 	log?: PricingLog,
 	contextWindow?: number,
 	observedOccupancy?: number,
+	useReportedTotal: boolean = false,
 ): void {
 	if (!u) return;
 	piUsage.input = u.input_tokens ?? piUsage.input;
 	piUsage.output = u.output_tokens ?? piUsage.output;
 	piUsage.cacheRead = u.cache_read_tokens ?? piUsage.cacheRead;
 	piUsage.cacheWrite = u.cache_write_tokens ?? piUsage.cacheWrite;
-	// agy's total_tokens excludes cached tokens; Pi's context total must include them.
-	piUsage.totalTokens = piUsage.input + piUsage.output + piUsage.cacheRead + piUsage.cacheWrite;
+	const componentTotal = piUsage.input + piUsage.output + piUsage.cacheRead + piUsage.cacheWrite;
+	// Price from the raw aggregate billing counters before adjusting context-window fields.
 	priceUsage(modelId, piUsage, log);
-	// ACP occupancy is independent of aggregate billing counts. Only correct
-	// Pi's overflow inputs, after calculating total and cost from raw usage.
+	// Pi's calculateContextTokens() reads usage.totalTokens first (for both the
+	// footer % gauge and auto-compaction threshold):
+	// - stream-json: agy's total_tokens omits cache reads, so use componentTotal.
+	// - ACP: PromptResponse.usage aggregates every internal tool-call inference,
+	//   while observedOccupancy (usage_update.used) or AcpDriver's context-corrected
+	//   total_tokens reflects actual single-turn context occupancy.
+	const hasObserved = observedOccupancy !== undefined && Number.isFinite(observedOccupancy) && observedOccupancy > 0;
+	const reportedTotal =
+		useReportedTotal && u.total_tokens !== undefined && Number.isFinite(u.total_tokens) && u.total_tokens > 0
+			? u.total_tokens
+			: undefined;
+	const contextOccupancy = hasObserved ? observedOccupancy : reportedTotal;
+	piUsage.totalTokens = contextOccupancy ?? componentTotal;
+	// Prevent phantom silent-overflow detection (isContextOverflow checks
+	// input + cacheRead > contextWindow) when aggregate multi-step billing
+	// exceeds the window while proven context occupancy still fits.
 	const { input, output, cacheRead, cacheWrite } = piUsage;
 	const history = input + cacheRead;
-	if (observedOccupancy === undefined || !Number.isFinite(observedOccupancy) || observedOccupancy <= 0
-		|| contextWindow === undefined || !Number.isFinite(contextWindow) || observedOccupancy > contextWindow
+	if (contextOccupancy === undefined
+		|| contextWindow === undefined || !Number.isFinite(contextWindow) || contextOccupancy > contextWindow
 		|| !Number.isFinite(history) || history <= contextWindow
 		|| ![input, output, cacheRead, cacheWrite].every(count => Number.isFinite(count) && count >= 0)) return;
-	const budget = output < observedOccupancy ? observedOccupancy - output : observedOccupancy;
+	const budget = output < contextOccupancy ? contextOccupancy - output : contextOccupancy;
 	piUsage.input = Math.round((input / history) * budget);
 	piUsage.cacheRead = budget - piUsage.input;
 }

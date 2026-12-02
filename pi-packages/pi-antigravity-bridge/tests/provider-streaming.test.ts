@@ -251,9 +251,9 @@ test("streamSimple: acp engine ships the digest as a contextBlock, not inline", 
 		// Digest rides as the embeddedContext resource block...
 		assert.ok(seen.opts?.contextBlock, "contextBlock present");
 		assert.equal(seen.opts.contextBlock.uri, "urn:pi-bridge:context-digest/3");
-		// The digest block carries the framing preamble INTO the resource: an
+		// The context block carries the framing preamble INTO the resource: an
 		// unlabeled blob of other-agent turns is a mild injection surface.
-		assert.ok(seen.opts.contextBlock.text.includes("context from the broader pi session"));
+		assert.ok(seen.opts.contextBlock.text.includes("fresh Antigravity conversation continuing an existing Pi session"));
 		assert.ok(seen.opts.contextBlock.text.includes("claude says hi"));
 		// ...and stays out of the prompt text (no inline preamble).
 		assert.equal(seen.opts.prompt, "current");
@@ -288,7 +288,7 @@ test("streamSimple: stream-json engine keeps the digest inline in the prompt", a
 			{ cwd: process.cwd() } as unknown as SimpleStreamOptions,
 		);
 		for await (const ev of stream) void ev;
-		assert.match(streamSeen.opts?.prompt ?? "", /context from the broader pi session/);
+		assert.match(streamSeen.opts?.prompt ?? "", /fresh Antigravity conversation continuing an existing Pi session/);
 		assert.match(streamSeen.opts?.prompt ?? "", /claude says hi/);
 		assert.equal(streamSeen.opts?.contextBlock, undefined);
 		assert.equal(acpSeen.opts, undefined, "acp driver must not run");
