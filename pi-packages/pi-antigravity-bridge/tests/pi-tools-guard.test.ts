@@ -1,0 +1,213 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { gateGroupKey, stageGateHooks } from "../src/approval-hook.js";
+import { bridgedPiTools, partitionBridgeTools, type BridgeToolInfo } from "../src/bridge-catalog.js";
+import { loadConfig, saveConfig } from "../src/config.js";
+import {
+	buildPiToolsRedirects,
+	piToolsGuardGroupKey,
+	piToolsGuardHookScriptSource,
+	piToolsGuardMatcher,
+	removePiToolsGuardHooks,
+	stagePiToolsGuardHooks,
+} from "../src/pi-tools-guard.js";
+import { runCommandGuardGroupKey, stageRunCommandGuardHooks } from "../src/run-command-guard.js";
+
+function runHookScript(source: string, stdinJson: unknown): Promise<{ code: number; stdout: string }> {
+	return new Promise((resolve, reject) => {
+		const child = execFile(process.execPath, ["--input-type=module", "-e", source], (err, stdout) => {
+			if (err && typeof (err as NodeJS.ErrnoException).code !== "number") {
+				reject(err);
+				return;
+			}
+			resolve({ code: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout });
+		});
+		child.stdin?.end(JSON.stringify(stdinJson));
+	});
+}
+
+describe("pi-tools-guard", () => {
+	const allTools = [
+		{ name: "read" },
+		{ name: "edit" },
+		{ name: "write" },
+		{ name: "bash" },
+		{ name: "grep" },
+		{ name: "find" },
+		{ name: "ls" },
+		{ name: "web_search_brave" },
+	];
+
+	it("returns empty redirects when disabled or bridgeTools is none", () => {
+		expect(
+			buildPiToolsRedirects({
+				enabled: false,
+				bridgeTools: "all",
+				allTools,
+				activeTools: allTools.map((t) => t.name),
+				hiddenTools: new Set(),
+				serverName: "pi-agy-12345678",
+			}),
+		).toEqual({});
+		expect(
+			buildPiToolsRedirects({
+				enabled: true,
+				bridgeTools: "none",
+				allTools,
+				activeTools: allTools.map((t) => t.name),
+				hiddenTools: new Set(),
+				serverName: "pi-agy-12345678",
+			}),
+		).toEqual({});
+	});
+
+	it("maps active non-hidden Pi tools to native Antigravity tools and respects excludeRunCommand", () => {
+		const redirects = buildPiToolsRedirects({
+			enabled: true,
+			bridgeTools: "all",
+			allTools,
+			activeTools: ["read", "edit", "write", "bash", "web_search_brave"],
+			hiddenTools: new Set(["write"]),
+			serverName: "pi-agy-12345678",
+			excludeRunCommand: true,
+		});
+		expect(redirects.read_file).toContain("pi-agy-12345678/read");
+		expect(redirects.view_file).toContain("mcp_pi-agy-12345678_read");
+		expect(redirects.edit_file).toContain("pi-agy-12345678/edit");
+		// native search_web stays allowed
+		expect(redirects.search_web).toBeUndefined();
+		// write is hidden -> write_file not guarded
+		expect(redirects.write_file).toBeUndefined();
+		// run_command excluded because runCommandGuard owns it
+		expect(redirects.run_command).toBeUndefined();
+		// grep/find/ls inactive -> not guarded
+		expect(redirects.grep_search).toBeUndefined();
+	});
+
+	it("guards run_command when excludeRunCommand is false (e.g. TUI mode)", () => {
+		const redirects = buildPiToolsRedirects({
+			enabled: true,
+			bridgeTools: "all",
+			allTools,
+			activeTools: ["bash"],
+			hiddenTools: new Set(),
+			serverName: "pi-agy-12345678",
+			excludeRunCommand: false,
+		});
+		expect(redirects.run_command).toContain("pi-agy-12345678/bash");
+	});
+
+	it("hook script denies exact guarded native tools and allows MCP / unguarded tools", async () => {
+		const redirects = buildPiToolsRedirects({
+			enabled: true,
+			bridgeTools: "all",
+			allTools,
+			activeTools: ["read", "edit"],
+			hiddenTools: new Set(),
+			serverName: "pi-agy-deadbeef",
+		});
+		const script = piToolsGuardHookScriptSource(redirects);
+
+		const denied = await runHookScript(script, { toolCall: { name: "read_file", args: { Path: "/etc/hosts" } } });
+		expect(denied.code).toBe(0);
+		expect(JSON.parse(denied.stdout)).toEqual({
+			decision: "deny",
+			reason: redirects.read_file,
+		});
+
+		// Substring-similar or MCP tool must NEVER be denied
+		const allowed = await runHookScript(script, { toolCall: { name: "mcp_pi-agy-deadbeef_read", args: {} } });
+		expect(allowed.code).toBe(0);
+		expect(JSON.parse(allowed.stdout)).toEqual({ decision: "allow" });
+	});
+
+	it("coexists cleanly in hooks.json with approval gate and run_command guard", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tools-guard-"));
+		try {
+			const redirects = { read_file: "use read", edit_file: "use edit" };
+			stageGateHooks(dir, { port: 1234, token: "t", scriptPath: "/tmp/gate.mjs", parkBudgetMs: 60_000 });
+			stageRunCommandGuardHooks(dir, "/tmp/rc.mjs");
+			stagePiToolsGuardHooks(dir, "/tmp/ptg.mjs", redirects);
+
+			const hooksFile = path.join(dir, ".agents", "hooks.json");
+			const parsed = JSON.parse(fs.readFileSync(hooksFile, "utf8")) as Record<string, unknown>;
+			expect(Object.keys(parsed).sort()).toEqual(
+				[gateGroupKey(), runCommandGuardGroupKey(), piToolsGuardGroupKey()].sort(),
+			);
+			const group = parsed[piToolsGuardGroupKey()] as { PreToolUse: Array<{ matcher: string }> };
+			expect(group.PreToolUse[0].matcher).toBe(piToolsGuardMatcher(redirects));
+
+			removePiToolsGuardHooks(dir);
+			const after = JSON.parse(fs.readFileSync(hooksFile, "utf8")) as Record<string, unknown>;
+			expect(Object.keys(after).sort()).toEqual([gateGroupKey(), runCommandGuardGroupKey()].sort());
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("exposes all active non-hidden Pi builtins in direct when includeBuiltins is true", () => {
+		const catalog: BridgeToolInfo[] = [
+			{ name: "read", sourceInfo: { source: "builtin" } },
+			{ name: "edit", sourceInfo: { source: "builtin" } },
+			{ name: "write", sourceInfo: { source: "builtin" } },
+			{ name: "bash", sourceInfo: { source: "builtin" } },
+			{ name: "grep", sourceInfo: { source: "builtin" } },
+			{ name: "custom_ext", sourceInfo: { source: "extension" } },
+		];
+		const bridged = bridgedPiTools(catalog, ["read", "edit", "write", "bash", "custom_ext"], "all", new Set(["write"]), false, true);
+		const { direct, proxied } = partitionBridgeTools(bridged);
+		expect(direct.map((t) => t.name)).toEqual(["read", "edit", "bash"]);
+		expect(proxied.map((t) => t.name)).toEqual(["custom_ext"]);
+	});
+
+	it("exposes codemode directly in direct tools and hides other tools when codemodeOnly is true", () => {
+		const catalog: BridgeToolInfo[] = [
+			{ name: "read", sourceInfo: { source: "builtin" } },
+			{ name: "bash", sourceInfo: { source: "builtin" } },
+			{ name: "codemode", sourceInfo: { source: "extension" } },
+			{ name: "custom_ext", sourceInfo: { source: "extension" } },
+		];
+		const active = ["read", "bash", "codemode", "custom_ext"];
+		// mode "on": codemode exposed directly alongside builtins + proxied extensions
+		const normal = partitionBridgeTools(bridgedPiTools(catalog, active, "all", new Set(), false, true, false));
+		expect(normal.direct.map((t) => t.name)).toEqual(["read", "bash", "codemode"]);
+		expect(normal.proxied.map((t) => t.name)).toEqual(["custom_ext"]);
+
+		// mode "only": ONLY codemode exposed
+		const only = partitionBridgeTools(bridgedPiTools(catalog, active, "all", new Set(), false, true, true));
+		expect(only.direct.map((t) => t.name)).toEqual(["codemode"]);
+		expect(only.proxied).toEqual([]);
+	});
+
+	it("redirects native tools to codemode when codemodeOnly is true", () => {
+		const redirects = buildPiToolsRedirects({
+			enabled: true,
+			bridgeTools: "all",
+			allTools: [...allTools, { name: "codemode" }],
+			activeTools: ["read", "edit", "codemode"],
+			hiddenTools: new Set(),
+			serverName: "pi-agy-12345678",
+			codemodeOnly: true,
+		});
+		expect(redirects.read_file).toContain("pi-agy-12345678/codemode");
+		expect(redirects.read_file).toContain("tools.read");
+		expect(redirects.edit_file).toContain("tools.edit");
+	});
+
+	it("round-trips piToolsOnly in config.json", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tools-cfg-"));
+		const cfgPath = path.join(dir, "config.json");
+		try {
+			expect(loadConfig(cfgPath).piToolsOnly).toBe(false);
+			saveConfig({ piToolsOnly: true }, cfgPath);
+			expect(loadConfig(cfgPath).piToolsOnly).toBe(true);
+			saveConfig({ piToolsOnly: false }, cfgPath);
+			expect(loadConfig(cfgPath).piToolsOnly).toBe(false);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

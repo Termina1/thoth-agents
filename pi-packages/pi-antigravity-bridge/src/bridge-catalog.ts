@@ -15,8 +15,8 @@ export const CALL_TOOL_NAME = "bridge_call_tool";
 const MAX_DESC_NAMES_CHARS = 4000;
 const MAX_INFO_TOOLS_PER_CALL = 20;
 
-/** Pi's seven built-in default tools; only these stay always-loaded when active. */
-const PI_DEFAULT_TOOLS = new Set(["read", "bash", "edit", "write", "grep", "find", "ls"]);
+/** Pi's built-in default tools (plus codemode); these stay always-loaded when active. */
+const PI_DEFAULT_TOOLS = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "codemode"]);
 
 const BRIDGE_INTERNAL_TOOLS = new Set([
 	"AskAntigravity",
@@ -51,14 +51,22 @@ export function bridgedPiTools(
 	mode: BridgeTools,
 	hidden: ReadonlySet<string>,
 	guardActive = false,
+	includeBuiltins = false,
+	codemodeOnly = false,
 ): BridgeToolInfo[] {
 	if (mode === "none") return [];
 	const enabled = new Set(active);
+	if (codemodeOnly && enabled.has("codemode") && !hidden.has("codemode")) {
+		const codemodeTool = all.find((tool) => tool.name === "codemode");
+		if (codemodeTool) return [codemodeTool];
+	}
 	return all.filter((tool) => {
 		if (!enabled.has(tool.name) || hidden.has(tool.name)) return false;
 		// Never bridge the bridge's own tools. agy has native web tools, so
 		// our quota-burning one-shot wrappers must not tempt it through MCP.
 		if (BRIDGE_INTERNAL_TOOLS.has(tool.name)) return false;
+		// When piToolsOnly is active, expose all active non-hidden Pi built-in tools.
+		if (includeBuiltins && tool.sourceInfo?.source === "builtin") return true;
 		// While the non-interactive run_command guard is active, expose active
 		// non-hidden Pi bash even when it is built-in-source.
 		if (guardActive && tool.name === "bash") return true;

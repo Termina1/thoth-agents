@@ -118,6 +118,14 @@ export function runCommandGuardGroupKey(pid: number = process.pid): string {
 	return `${RUN_COMMAND_GUARD_GROUP_PREFIX}-${pid}`;
 }
 
+/** Pi-tools-only guard group-key namespace (coexists with approval gate and run_command guard). */
+export const PI_TOOLS_GUARD_GROUP_PREFIX = "pi-bridge-pi-tools-guard";
+
+/** This session's pi-tools-only guard group key. */
+export function piToolsGuardGroupKey(pid: number = process.pid): string {
+	return `${PI_TOOLS_GUARD_GROUP_PREFIX}-${pid}`;
+}
+
 /** Matcher of the owned gate group: every native tool. The handler decides
  *  (allow-by-exception); a regex alternation matcher is what agy 1.5.x
  *  accepts (the historical `a|b|c` lists were live-probed). */
@@ -421,7 +429,7 @@ export function stageGateHooks(dir: string, opts: StageOptions): StageResult {
 		dir,
 		gateGroupKey(),
 		buildGateGroup(opts),
-		(k) => k === runCommandGuardGroupKey(),
+		(k) => k === runCommandGuardGroupKey() || k === piToolsGuardGroupKey(),
 	);
 }
 

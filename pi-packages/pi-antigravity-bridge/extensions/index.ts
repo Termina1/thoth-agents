@@ -108,6 +108,15 @@ import {
 	stageRunCommandGuardHooks,
 	writeGuardHookScript,
 } from "../src/run-command-guard.js";
+import {
+	buildPiToolsGuardGroup,
+	buildPiToolsRedirects,
+	piToolsGuardGroupKey,
+	piToolsGuardHookScriptSource,
+	removePiToolsGuardHooks,
+	stagePiToolsGuardHooks,
+	writePiToolsGuardHookScript,
+} from "../src/pi-tools-guard.js";
 import type { OwnedProcess } from "../src/owned-process.js";
 import { StreamDriver } from "../src/driver.js";
 import { AcpDriver } from "../src/acp/driver.js";
@@ -200,6 +209,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const bridgeDir = bridgeMcpConfigDir(instanceId);
 	const acpHooksDir = path.join(bridgeDir, "acp-hooks");
 	const guardScriptPath = path.join(bridgeDir, "run-command-guard.mjs");
+	const piToolsGuardScriptPath = path.join(bridgeDir, "pi-tools-guard.mjs");
 	let activeUi: ExtensionUIContext | null = null;
 	const claimActive = () => {
 		activeInstances.add(instanceId);
@@ -346,9 +356,40 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		});
 		return { active, serverName: currentDiscoveryServerName() };
 	};
+	interface PiToolsGuardSnapshot {
+		active: boolean;
+		redirects: Record<string, string>;
+	}
+	let sessionPiToolsGuardSnapshot: PiToolsGuardSnapshot | null = null;
 	const getGuardContext = (): GuardSnapshot => sessionGuardSnapshot ?? computeGuardSnapshot();
+	const CODEMODE_ONLY_SYMBOL = Symbol.for("pi.dashboard.codemodeOnly");
+	const isCodemodeOnlySession = (): boolean => {
+		const override = (globalThis as Record<symbol, unknown>)[CODEMODE_ONLY_SYMBOL];
+		if (typeof override === "boolean") return override;
+		try {
+			return (pi as { getSettings?: () => { codemode?: { mode?: string } } }).getSettings?.()?.codemode?.mode === "only";
+		} catch {
+			return false;
+		}
+	};
+	const computePiToolsGuardSnapshot = (runCmdGuard: GuardSnapshot = getGuardContext()): PiToolsGuardSnapshot => {
+		const cfg = loadConfig();
+		const redirects = buildPiToolsRedirects({
+			enabled: cfg.piToolsOnly,
+			bridgeTools: cfg.bridgeTools,
+			allTools: pi.getAllTools(),
+			activeTools: pi.getActiveTools(),
+			hiddenTools: hiddenBridgeTools,
+			serverName: runCmdGuard.serverName,
+			excludeRunCommand: runCmdGuard.active,
+			codemodeOnly: isCodemodeOnlySession(),
+		});
+		return { active: Object.keys(redirects).length > 0, redirects };
+	};
+	const getPiToolsGuardContext = (): PiToolsGuardSnapshot => sessionPiToolsGuardSnapshot ?? computePiToolsGuardSnapshot();
 	const clearGuardSnapshot = (): void => {
 		sessionGuardSnapshot = null;
+		sessionPiToolsGuardSnapshot = null;
 	};
 	const getBridgeTools = () => {
 		const cfg = loadConfig();
@@ -358,6 +399,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			cfg.bridgeTools,
 			hiddenBridgeTools,
 			getGuardContext().active,
+			cfg.piToolsOnly && cfg.bridgeTools !== "none",
+			isCodemodeOnlySession(),
 		);
 	};
 	// Approval-gate hook script (instance-owned, token embedded). Written at session
@@ -372,6 +415,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	let gateMode: ReturnType<typeof resolveGateMode> = "off";
 	let gateSpec: OwnedHookSpec | null = null;
 	let guardVerified = false;
+	let piToolsGuardVerified = false;
 	let lastAcpHome: string | undefined;
 	let helperListTools: McpBridgeDeps["listTools"] | undefined;
 	const helpers = new Set<() => Promise<void>>();
@@ -381,6 +425,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		group: buildRunCommandGuardGroup(guardScriptPath),
 		scriptPath: guardScriptPath,
 		scriptSource: guardHookScriptSource(formatRunCommandGuardReason(guard.serverName)),
+	});
+	const piToolsGuardSpec = (ptg: PiToolsGuardSnapshot = getPiToolsGuardContext()): OwnedHookSpec => ({
+		label: "pi-tools-only guard",
+		groupKey: piToolsGuardGroupKey(),
+		group: buildPiToolsGuardGroup(piToolsGuardScriptPath, ptg.redirects),
+		scriptPath: piToolsGuardScriptPath,
+		scriptSource: piToolsGuardHookScriptSource(ptg.redirects),
 	});
 	const refuseGate = (why: string): never => {
 		throw new Error(`Antigravity approval gate is enabled but ${why}; refusing to dispatch this turn (fail closed).`);
@@ -392,6 +443,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	 *  run_command itself (see denyApprovalReason below). */
 	function verifyGateDelivery(carrier: "acp" | "stream-json"): void {
 		guardVerified = false;
+		piToolsGuardVerified = false;
 		if (gateMode === "off") return;
 		if (!mcpHandle || !gateSpec) refuseGate("its bridge or hook handler is unavailable");
 		let file: string;
@@ -403,13 +455,26 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			file = hooksFilePath(bridgeDir);
 		}
 		const guard = getGuardContext();
-		const specs = guard.active ? [gateSpec!, guardSpec(guard)] : [gateSpec!];
+		const ptg = getPiToolsGuardContext();
+		const specs = [
+			gateSpec!,
+			...(guard.active ? [guardSpec(guard)] : []),
+			...(ptg.active ? [piToolsGuardSpec(ptg)] : []),
+		];
 		const result = verifyOwnedHookGroups(file, specs);
 		const gateProblem = result.get(gateSpec!.groupKey);
 		if (gateProblem) refuseGate(gateProblem);
 		const guardProblem = guard.active ? result.get(runCommandGuardGroupKey()) : undefined;
 		guardVerified = guard.active && guardProblem === null;
 		if (guard.active && !guardVerified) fileLog.log("run-command-guard-unverified", { carrier, reason: guardProblem }, "warn");
+		const ptgProblem = ptg.active ? result.get(piToolsGuardGroupKey()) : undefined;
+		piToolsGuardVerified = ptg.active && ptgProblem === null;
+		if (ptg.active && !piToolsGuardVerified) fileLog.log("pi-tools-guard-unverified", { carrier, reason: ptgProblem }, "warn");
+	}
+	function cleanupEmptyAcpHooksDir(): void {
+		if (!guardHooksStaged(acpHooksDir)) {
+			try { fs.rmSync(acpHooksDir, { recursive: true, force: true }); } catch { /* best effort */ }
+		}
 	}
 	function syncRunCommandGuardHooks(guard: GuardSnapshot = getGuardContext()): boolean {
 		if (guard.active) {
@@ -420,7 +485,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				// edit gate; the hooks-only add-dir is the gate-off delivery.
 				if (gateMode !== "off") {
 					removeRunCommandGuardHooks(acpHooksDir);
-					try { fs.rmSync(acpHooksDir, { recursive: true, force: true }); } catch { /* best effort */ }
+					cleanupEmptyAcpHooksDir();
 				} else {
 					stageRunCommandGuardHooks(acpHooksDir, guardScriptPath);
 				}
@@ -433,9 +498,32 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			removeRunCommandGuardHooks(bridgeDir);
 			removeRunCommandGuardHooks(acpHooksDir);
 			try { fs.rmSync(guardScriptPath, { force: true }); } catch { /* best effort */ }
-			try { fs.rmSync(acpHooksDir, { recursive: true, force: true }); } catch { /* best effort */ }
+			cleanupEmptyAcpHooksDir();
 		}
 		return guard.active;
+	}
+	function syncPiToolsGuardHooks(ptg: PiToolsGuardSnapshot = getPiToolsGuardContext()): boolean {
+		if (ptg.active) {
+			writePiToolsGuardHookScript(piToolsGuardScriptPath, ptg.redirects);
+			if (engine === "acp") {
+				if (gateMode !== "off") {
+					removePiToolsGuardHooks(acpHooksDir);
+					cleanupEmptyAcpHooksDir();
+				} else {
+					stagePiToolsGuardHooks(acpHooksDir, piToolsGuardScriptPath, ptg.redirects);
+				}
+				removePiToolsGuardHooks(bridgeDir);
+			} else {
+				stagePiToolsGuardHooks(bridgeDir, piToolsGuardScriptPath, ptg.redirects);
+				removePiToolsGuardHooks(acpHooksDir);
+			}
+		} else {
+			removePiToolsGuardHooks(bridgeDir);
+			removePiToolsGuardHooks(acpHooksDir);
+			try { fs.rmSync(piToolsGuardScriptPath, { force: true }); } catch { /* best effort */ }
+			cleanupEmptyAcpHooksDir();
+		}
+		return ptg.active;
 	}
 	let managedAcpCleanupRan = false;
 	let legacyAcpWarningShown = false;
@@ -474,7 +562,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				try {
 					if (!gateSpec) refuseGate("its bridge or hook handler is unavailable");
 					const guard = getGuardContext();
-					mergeOwnedHookGroups(homeHooksFile(home), guard.active ? [gateSpec!, guardSpec(guard)] : [gateSpec!]);
+					const ptg = getPiToolsGuardContext();
+					mergeOwnedHookGroups(homeHooksFile(home), [
+						gateSpec!,
+						...(guard.active ? [guardSpec(guard)] : []),
+						...(ptg.active ? [piToolsGuardSpec(ptg)] : []),
+					]);
 				} catch (error) {
 					removeStagedAgyHome(home);
 					throw error;
@@ -1222,6 +1315,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (name === CALL_TOOL_NAME) {
 				const parsed = parseBridgeCallRequest(args, getBridgeTools());
 				if (!parsed.ok) {
+					if (isCodemodeOnlySession() && typeof args.name === "string" && args.name.trim()) {
+						const target = args.name.trim();
+						return Promise.resolve({
+							content: [{ type: "text", text: `Pi tool ${target} is hidden in codemode-only mode. Use the codemode tool (${currentDiscoveryServerName()}/codemode) calling tools.${target}(...) instead.` }],
+							isError: true,
+						});
+					}
 					return Promise.resolve({ content: [{ type: "text", text: parsed.error }], isError: true });
 				}
 				return dispatchPiTool(parsed.name, parsed.args);
@@ -1230,6 +1330,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				// Only authorized default-name tools may be called directly.
 				// Cached extension schemas must not bypass the proxies.
 				if (!partitionBridgeTools(getBridgeTools()).direct.some((tool) => tool.name === name)) {
+					if (isCodemodeOnlySession() && name !== "codemode") {
+						return Promise.resolve({
+							content: [{ type: "text", text: `Pi tool ${name} is hidden in codemode-only mode. Use the codemode tool (${currentDiscoveryServerName()}/codemode) calling tools.${name}(...) instead.` }],
+							isError: true,
+						});
+					}
 					return Promise.resolve({ content: [{ type: "text", text: `Pi tool ${name} is not active or not exposed to Antigravity` }], isError: true });
 				}
 				return dispatchPiTool(name, args);
@@ -1253,6 +1359,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			acpServerName = serverName;
 		}
 		sessionGuardSnapshot = computeGuardSnapshot();
+		sessionPiToolsGuardSnapshot = computePiToolsGuardSnapshot(sessionGuardSnapshot);
 		const r = await startMcpServer(
 			{
 				listTools,
@@ -1263,11 +1370,21 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				// (independent of approvals.mode); verified -> the guard hook owns the
 				// denial and the gate passes; guard intentionally inactive -> Pi approval.
 				denyApprovalReason: (name) => {
-					if (name !== "run_command") return undefined;
-					const guard = getGuardContext();
-					return guard.active && !guardVerified ? formatRunCommandGuardReason(guard.serverName) : undefined;
+					if (name === "run_command") {
+						const guard = getGuardContext();
+						if (guard.active && !guardVerified) return formatRunCommandGuardReason(guard.serverName);
+					}
+					const ptg = getPiToolsGuardContext();
+					if (ptg.active && !piToolsGuardVerified && Object.prototype.hasOwnProperty.call(ptg.redirects, name)) {
+						return ptg.redirects[name];
+					}
+					return undefined;
 				},
-				allowApproval: (name) => name === "run_command" && getGuardContext().active && guardVerified,
+				allowApproval: (name) => {
+					if (name === "run_command" && getGuardContext().active && guardVerified) return true;
+					const ptg = getPiToolsGuardContext();
+					return ptg.active && piToolsGuardVerified && Object.prototype.hasOwnProperty.call(ptg.redirects, name);
+				},
 			},
 			{
 				log: mcpLog, configDir: bridgeDir, serverName,
@@ -1319,6 +1436,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				if (gateMode === "off") throw error;
 				guardVerified = false;
 				fileLog.log("run-command-guard-stage-failed", { engine, message: String(error) }, "warn");
+			}
+			try {
+				if (syncPiToolsGuardHooks()) {
+					fileLog.log("pi-tools-guard-staged", { engine, server: currentDiscoveryServerName(), count: Object.keys(getPiToolsGuardContext().redirects).length }, "info");
+				}
+			} catch (error) {
+				if (gateMode === "off") throw error;
+				piToolsGuardVerified = false;
+				fileLog.log("pi-tools-guard-stage-failed", { engine, message: String(error) }, "warn");
 			}
 
 			// --- Approval gate (docs/TODO.md 2.5) ------------------------------
@@ -1501,7 +1627,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
 			removeRunCommandGuardHooks(bridgeDir);
 			removeRunCommandGuardHooks(acpHooksDir);
+			removePiToolsGuardHooks(bridgeDir);
+			removePiToolsGuardHooks(acpHooksDir);
 			try { fs.rmSync(guardScriptPath, { force: true }); } catch { /* best effort */ }
+			try { fs.rmSync(piToolsGuardScriptPath, { force: true }); } catch { /* best effort */ }
 			try { fs.rmSync(acpHooksDir, { recursive: true, force: true }); } catch { /* best effort */ }
 			if (gateScriptPath) {
 				try {
@@ -1577,6 +1706,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("digest:", config.digest ? "on (legacy)" : "off"),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
 		row("runCommandGuard:", config.runCommandGuard ? "on (non-tui)" : "off"),
+		row("piToolsOnly:", config.piToolsOnly ? "on" : "off"),
 	];
 }
 

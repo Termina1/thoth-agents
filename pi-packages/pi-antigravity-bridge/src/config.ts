@@ -189,6 +189,10 @@ export interface AgyConfig {
 	 *  bash tool instead. Default true; tui sessions are unaffected. Set false
 	 *  in config.json to disable the guard in all sessions. */
 	runCommandGuard: boolean;
+	/** Expose Pi builtin tools (read/edit/write/grep/find/ls/bash) over MCP
+	 *  and refuse equivalent Antigravity native tools via a PreToolUse guard
+	 *  so every file/search/shell call surfaces as a real Pi tool call. */
+	piToolsOnly: boolean;
 }
 
 const DEFAULTS: AgyConfig = {
@@ -213,6 +217,7 @@ const DEFAULTS: AgyConfig = {
 	approvals: { gateMode: "auto", mode: "ask" },
 	acp: { usageEstimate: "estimate" },
 	runCommandGuard: true,
+	piToolsOnly: false,
 };
 
 /** Hard ceiling for a free-typed turn cap: one day, in minutes. */
@@ -403,6 +408,9 @@ export function loadConfig(configPath: string = CONFIG_PATH): AgyConfig {
 	const runCommandGuard = typeof file.runCommandGuard === "boolean"
 		? file.runCommandGuard
 		: DEFAULTS.runCommandGuard;
+	const piToolsOnly = typeof file.piToolsOnly === "boolean"
+		? file.piToolsOnly
+		: DEFAULTS.piToolsOnly;
 
 	return {
 		engine,
@@ -427,6 +435,7 @@ export function loadConfig(configPath: string = CONFIG_PATH): AgyConfig {
 		agent,
 		approvals: { gateMode, mode: gateAskMode },
 		runCommandGuard,
+		piToolsOnly,
 	};
 }
 
@@ -447,6 +456,7 @@ export function saveConfig(patch: Partial<AgyConfig>, configPath: string = CONFI
 	};
 	next.acp = { usageEstimate: next.acp?.usageEstimate ?? DEFAULTS.acp.usageEstimate };
 	next.runCommandGuard = typeof next.runCommandGuard === "boolean" ? next.runCommandGuard : DEFAULTS.runCommandGuard;
+	next.piToolsOnly = typeof next.piToolsOnly === "boolean" ? next.piToolsOnly : DEFAULTS.piToolsOnly;
 	writeConfigJson(configPath, next);
 	return next;
 }

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import {
 	gateGroupKey,
 	hooksFilePath,
+	piToolsGuardGroupKey,
 	removeManagedHooksGroup,
 	runCommandGuardGroupKey,
 	stageManagedHooksGroup,
@@ -82,7 +83,7 @@ export function stageRunCommandGuardHooks(dir: string, scriptPath: string): Stag
 		dir,
 		runCommandGuardGroupKey(),
 		buildRunCommandGuardGroup(scriptPath),
-		(k) => k === gateGroupKey(),
+		(k) => k === gateGroupKey() || k === piToolsGuardGroupKey(),
 	);
 }
 
