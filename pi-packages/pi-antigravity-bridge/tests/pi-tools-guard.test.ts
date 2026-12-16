@@ -15,7 +15,7 @@ import {
 	stagePiToolsGuardHooks,
 } from "../src/pi-tools-guard.js";
 import { runCommandGuardGroupKey, stageRunCommandGuardHooks } from "../src/run-command-guard.js";
-import { consumeActivity, ToolRoundTrips, WrapperReplay } from "../src/provider.js";
+import { consumeActivity, readAcpSearchWebOutput, ToolRoundTrips, WrapperReplay } from "../src/provider.js";
 import { TurnDiffContext } from "../src/diff-render.js";
 import { mapUpdate } from "../src/acp/events.js";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
@@ -268,6 +268,29 @@ describe("pi-tools-guard", () => {
 			toolCallId: "tc-1",
 			output: "The search for Node.js returned Node 26 LTS.",
 		});
+	});
+
+	it("reads search_web summary and sources from transcript_full.jsonl tail", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-transcript-"));
+		const file = path.join(dir, "transcript_full.jsonl");
+		try {
+			const lines = [
+				JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "search_web", args: { query: "Rust 2026" } }] }),
+				JSON.stringify({
+					step_index: 2,
+					type: "GENERIC",
+					content:
+						'Created At: 2026-12-16T14:15:37+01:00\nCompleted At: 2026-12-16T14:15:39+01:00\nThe search for "Rust 2026" returned the following summary:\nRust 1.100.1 is latest.\n\nSources:\n[1] [rust-lang.org](https://rust-lang.org)',
+				}),
+			];
+			fs.writeFileSync(file, lines.join("\n") + "\n");
+			const out = readAcpSearchWebOutput("conv-1", "Rust 2026", file);
+			expect(out).toContain("Rust 1.100.1 is latest.");
+			expect(out).toContain("https://rust-lang.org");
+			expect(out).not.toContain("Created At:");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("round-trips piToolsOnly in config.json", () => {

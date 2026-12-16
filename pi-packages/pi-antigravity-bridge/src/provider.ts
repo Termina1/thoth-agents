@@ -71,6 +71,7 @@ import { classifyQuotaOutcome, quotaErrorMessage } from "./quota-notice.js";
 import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-gate.js";
 import type { ApprovalDecision, ApprovalPayload, ApprovalParkApi } from "./mcp-server.js";
 import path from "node:path";
+import { agyConversationDir } from "./agy-paths.js";
 import { TurnDiffContext, createExecGitOps, formatInlineDiff, parseEditToolInput } from "./diff-render.js";
 import { stageSyspromptAgent } from "./sysprompt-agent.js";
 import { emitLifecycle } from "./lifecycle.js";
@@ -1363,6 +1364,56 @@ function callIdArg(args: Record<string, unknown>): string | undefined {
 }
 
 const ACP_REPLAY_NATIVE_TOOLS = new Set(["search_web"]);
+const TRANSCRIPT_TAIL_BYTES = 64 * 1024;
+
+/** Read the latest search_web summary+sources from agy's transcript_full.jsonl
+ *  when the ACP tool_call_update frame omits result text. Reads only the tail
+ *  of the file so lookup stays O(1) on long conversations. */
+export function readAcpSearchWebOutput(
+	conversationId: string,
+	query?: string,
+	transcriptPathOverride?: string,
+): string | undefined {
+	const file =
+		transcriptPathOverride ??
+		path.join(agyConversationDir("acp", conversationId), ".system_generated", "logs", "transcript_full.jsonl");
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(file, "r");
+		const size = fs.fstatSync(fd).size;
+		if (size <= 0) return undefined;
+		const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
+		const buf = Buffer.alloc(size - start);
+		fs.readSync(fd, buf, 0, buf.length, start);
+		const lines = buf.toString("utf8").split("\n");
+		if (start > 0) lines.shift(); // drop partial leading line
+		const clean = (raw: string): string =>
+			raw.replace(/^(?:(?:Created|Completed) At:[^\n]*\n)+/gm, "").trim();
+		const needle = query ? `The search for "${query}"` : undefined;
+		let fallback: string | undefined;
+		for (let i = lines.length - 1; i >= 0; i--) {
+			const line = lines[i]?.trim();
+			if (!line) continue;
+			let entry: { type?: unknown; content?: unknown };
+			try {
+				entry = JSON.parse(line) as { type?: unknown; content?: unknown };
+			} catch {
+				continue;
+			}
+			if (entry.type !== "GENERIC" || typeof entry.content !== "string") continue;
+			if (!entry.content.includes('The search for "')) continue;
+			if (needle && entry.content.includes(needle)) return clean(entry.content);
+			if (!fallback) fallback = clean(entry.content);
+		}
+		return fallback;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try { fs.closeSync(fd); } catch { /* ignore */ }
+		}
+	}
+}
 
 function stringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
 	for (const k of keys) {
@@ -1440,7 +1491,11 @@ export function consumeActivity(
 					const id = nextRtId("wrap");
 					const query = stringArg(activity.args, ["query", "Query", "search_query"]);
 					const domain = stringArg(activity.args, ["domain", "Domain"]);
-					feats.replay!.set(id, activity.output ?? (query ? `Searched web: "${query}" (ACP server did not include result text in tool_call_update)` : "(agy recorded no output)"));
+					const resolvedOutput =
+						activity.output ??
+						(feats.handle?.conversationId ? readAcpSearchWebOutput(feats.handle.conversationId, query) : undefined) ??
+						(query ? `Searched web: "${query}"` : "(agy recorded no output)");
+					feats.replay!.set(id, resolvedOutput);
 					feats.roundTrips!.track(id, activity.name, feats.handle, feats.replayEpoch);
 					feats.beforePark?.();
 					emitToolUse(stream, blocks, id, "antigravity", {
