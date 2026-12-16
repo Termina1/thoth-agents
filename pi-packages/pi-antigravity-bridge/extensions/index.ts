@@ -1054,6 +1054,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		parameters: Type.Object({
 			tool: Type.String({ description: "agy tool name that produced this step." }),
 			key: Type.String({ description: "Internal replay key. Do not fabricate." }),
+			query: Type.Optional(Type.String({ description: "Search query when tool is search_web." })),
+			domain: Type.Optional(Type.String({ description: "Optional domain filter when tool is search_web." })),
 		}),
 		execute: async (_toolCallId, params) => {
 			const key = (params as { key?: string }).key ?? "";

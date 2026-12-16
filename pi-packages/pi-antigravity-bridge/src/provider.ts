@@ -1361,6 +1361,29 @@ function callIdArg(args: Record<string, unknown>): string | undefined {
 	return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+const ACP_REPLAY_NATIVE_TOOLS = new Set(["search_web"]);
+
+function stringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
+	for (const k of keys) {
+		const v = args[k];
+		if (typeof v === "string" && v.trim().length > 0) return v.trim();
+	}
+	return undefined;
+}
+
+function shouldReplayAcpNativeTool(
+	activity: { name: string; mcpServer?: string },
+	feats: ActivityFeatures,
+): boolean {
+	return (
+		feats.engine === "acp" &&
+		!activity.mcpServer &&
+		ACP_REPLAY_NATIVE_TOOLS.has(activity.name) &&
+		Boolean(feats.replay && feats.roundTrips) &&
+		(!feats.nativeActive || feats.nativeActive("antigravity"))
+	);
+}
+
 export function consumeActivity(
 	stream: AssistantMessageEventStream,
 	blocks: BlockState,
@@ -1399,7 +1422,7 @@ export function consumeActivity(
 		case "tool_start":
 			// Transient status while Antigravity executes; no Pi tool call or
 			// model-facing result is produced. Persist a card only on completion.
-			if (feats.engine === "acp" && feats.onNativeEvent) {
+			if (feats.engine === "acp" && feats.onNativeEvent && !shouldReplayAcpNativeTool(activity, feats)) {
 				emitLifecycle(() => feats.onNativeEvent?.({ name: activity.name, mcpServer: activity.mcpServer, status: "started", callId: callIdArg(activity.args) }));
 			}
 			return "continue";
@@ -1412,6 +1435,21 @@ export function consumeActivity(
 			//      lands on disk. Read it and diff against git HEAD - the same
 			//      output the stream-json engine produces, one readFileSync.
 			if (feats.engine === "acp") {
+				if (shouldReplayAcpNativeTool(activity, feats)) {
+					const id = nextRtId("wrap");
+					const query = stringArg(activity.args, ["query", "Query", "search_query"]);
+					const domain = stringArg(activity.args, ["domain", "Domain"]);
+					feats.replay!.set(id, activity.output ?? "(agy recorded no output)");
+					feats.roundTrips!.track(id, activity.name, feats.handle, feats.replayEpoch);
+					feats.beforePark?.();
+					emitToolUse(stream, blocks, id, "antigravity", {
+						tool: activity.name,
+						...(query ? { query } : {}),
+						...(domain ? { domain } : {}),
+						key: id,
+					});
+					return "parked";
+				}
 				const d = activity.diff;
 				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpEditFileArg(activity.args) : undefined;
 				const file = d?.path ?? (editFile ? (path.isAbsolute(editFile) ? editFile : path.resolve(cwd, editFile)) : undefined);

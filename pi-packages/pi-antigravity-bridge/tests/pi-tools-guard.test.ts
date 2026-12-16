@@ -15,6 +15,9 @@ import {
 	stagePiToolsGuardHooks,
 } from "../src/pi-tools-guard.js";
 import { runCommandGuardGroupKey, stageRunCommandGuardHooks } from "../src/run-command-guard.js";
+import { consumeActivity, ToolRoundTrips, WrapperReplay } from "../src/provider.js";
+import { TurnDiffContext } from "../src/diff-render.js";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 function runHookScript(source: string, stdinJson: unknown): Promise<{ code: number; stdout: string }> {
 	return new Promise((resolve, reject) => {
@@ -195,6 +198,61 @@ describe("pi-tools-guard", () => {
 		expect(redirects.read_file).toContain("pi-agy-12345678/codemode");
 		expect(redirects.read_file).toContain("tools.read");
 		expect(redirects.edit_file).toContain("tools.edit");
+	});
+
+	it("replays ACP native search_web through the display-only antigravity tool with query/domain and output", () => {
+		const stream = createAssistantMessageEventStream();
+		const partial = {
+			role: "assistant" as const,
+			content: [] as any[],
+			api: "agy-bridge" as const,
+			provider: "antigravity" as const,
+			model: "gemini-4-neon",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: Date.now(),
+		};
+		const blocks = { partial, textIdx: null, thinkingIdx: null, started: true };
+		const replay = new WrapperReplay();
+		const roundTrips = new ToolRoundTrips({} as any);
+		const nativeEvents: unknown[] = [];
+		const feats = {
+			engine: "acp" as const,
+			replay,
+			roundTrips,
+			nativeActive: (n: string) => n === "antigravity",
+			onNativeEvent: (ev: unknown) => nativeEvents.push(ev),
+		};
+
+		const startOutcome = consumeActivity(
+			stream,
+			blocks,
+			{ type: "tool_start", name: "search_web", args: { query: "pi codemode", domain: "github.com" } },
+			new TurnDiffContext({} as any),
+			"/tmp",
+			feats,
+		);
+		expect(startOutcome).toBe("continue");
+		expect(nativeEvents).toHaveLength(0);
+
+		const doneOutcome = consumeActivity(
+			stream,
+			blocks,
+			{ type: "tool_done", name: "search_web", args: { query: "pi codemode", domain: "github.com" }, output: "Result summary [1]" },
+			new TurnDiffContext({} as any),
+			"/tmp",
+			feats,
+		);
+		expect(doneOutcome).toBe("parked");
+		expect(nativeEvents).toHaveLength(0);
+		expect(partial.content).toHaveLength(1);
+		const call = partial.content[0] as { type: string; name: string; arguments: Record<string, unknown> };
+		expect(call.type).toBe("toolCall");
+		expect(call.name).toBe("antigravity");
+		expect(call.arguments.tool).toBe("search_web");
+		expect(call.arguments.query).toBe("pi codemode");
+		expect(call.arguments.domain).toBe("github.com");
+		expect(replay.take(String(call.arguments.key))).toBe("Result summary [1]");
 	});
 
 	it("round-trips piToolsOnly in config.json", () => {
