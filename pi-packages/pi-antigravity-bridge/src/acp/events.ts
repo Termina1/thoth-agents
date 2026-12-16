@@ -190,13 +190,27 @@ function chunkText(content: unknown): string {
  *  such as search_web's { output: "..." }). */
 function rawOutputText(rawOutput: unknown): string | undefined {
 	if (typeof rawOutput === "string") return rawOutput.length > 0 ? rawOutput : undefined;
-	if (typeof rawOutput !== "object" || rawOutput === null || Array.isArray(rawOutput)) return undefined;
-	const rec = rawOutput as Record<string, unknown>;
-	for (const key of ["output", "text", "result", "summary", "content"]) {
-		const v = rec[key];
-		if (typeof v === "string" && v.length > 0) return v;
+	if (typeof rawOutput !== "object" || rawOutput === null) return undefined;
+	if (Array.isArray(rawOutput)) {
+		const fromContent = contentText(rawOutput);
+		if (fromContent) return fromContent;
+	} else {
+		const rec = rawOutput as Record<string, unknown>;
+		for (const key of ["output", "text", "result", "summary", "content", "message"]) {
+			const v = rec[key];
+			if (typeof v === "string" && v.length > 0) return v;
+			if (Array.isArray(v)) {
+				const nested = contentText(v);
+				if (nested) return nested;
+			}
+		}
 	}
-	return undefined;
+	try {
+		const json = JSON.stringify(rawOutput, null, 2);
+		return json && json !== "{}" && json !== "[]" ? json.slice(0, 8000) : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function stringField(v: unknown): string | undefined {

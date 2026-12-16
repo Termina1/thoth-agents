@@ -1307,11 +1307,12 @@ export interface ActivityFeatures {
 	log?: DriverDeps["log"];
 }
 
-/** Process-wide counter: round-trip ids must never repeat across turns in
- *  one session transcript. */
+/** Process/reload-unique counter: round-trip ids must never repeat across
+ *  turns or /reload in one session transcript. */
+const RT_INSTANCE = randomUUID().slice(0, 6);
 let RT_SEQ = 0;
 function nextRtId(kind: "nat" | "wrap"): string {
-	return `${kind}-${++RT_SEQ}`;
+	return `${kind}-${RT_INSTANCE}-${++RT_SEQ}`;
 }
 
 /** Emit a complete toolCall block and end the pi call with toolUse.
@@ -1439,7 +1440,7 @@ export function consumeActivity(
 					const id = nextRtId("wrap");
 					const query = stringArg(activity.args, ["query", "Query", "search_query"]);
 					const domain = stringArg(activity.args, ["domain", "Domain"]);
-					feats.replay!.set(id, activity.output ?? "(agy recorded no output)");
+					feats.replay!.set(id, activity.output ?? (query ? `Searched web: "${query}" (ACP server did not include result text in tool_call_update)` : "(agy recorded no output)"));
 					feats.roundTrips!.track(id, activity.name, feats.handle, feats.replayEpoch);
 					feats.beforePark?.();
 					emitToolUse(stream, blocks, id, "antigravity", {
