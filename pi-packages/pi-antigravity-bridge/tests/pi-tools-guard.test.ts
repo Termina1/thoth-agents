@@ -17,6 +17,7 @@ import {
 import { runCommandGuardGroupKey, stageRunCommandGuardHooks } from "../src/run-command-guard.js";
 import { consumeActivity, ToolRoundTrips, WrapperReplay } from "../src/provider.js";
 import { TurnDiffContext } from "../src/diff-render.js";
+import { mapUpdate } from "../src/acp/events.js";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 function runHookScript(source: string, stdinJson: unknown): Promise<{ code: number; stdout: string }> {
@@ -253,6 +254,20 @@ describe("pi-tools-guard", () => {
 		expect(call.arguments.query).toBe("pi codemode");
 		expect(call.arguments.domain).toBe("github.com");
 		expect(replay.take(String(call.arguments.key))).toBe("Result summary [1]");
+	});
+
+	it("extracts text from structured ACP rawOutput (e.g. search_web { output })", () => {
+		const mapped = mapUpdate({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "tc-1",
+			status: "completed",
+			rawOutput: { output: "The search for Node.js returned Node 26 LTS." },
+		});
+		expect(mapped).toEqual({
+			kind: "tool_done",
+			toolCallId: "tc-1",
+			output: "The search for Node.js returned Node 26 LTS.",
+		});
 	});
 
 	it("round-trips piToolsOnly in config.json", () => {

@@ -97,7 +97,7 @@ export function mapUpdate(update: unknown): MappedUpdate {
 				return {
 					kind: "tool_done",
 					toolCallId: id,
-					output: contentText(u.content) ?? stringField(u.rawOutput),
+					output: contentText(u.content) ?? rawOutputText(u.rawOutput),
 					...(mcpServer ? { mcpServer } : {}),
 					...(mcp ? { mcp: true as const } : {}),
 					...(diff ? { diff } : {}),
@@ -184,6 +184,19 @@ function chunkText(content: unknown): string {
 		if (typeof c.text === "string") return c.text;
 	}
 	return "";
+}
+
+/** Extract displayable text from ACP rawOutput (string or structured envelope
+ *  such as search_web's { output: "..." }). */
+function rawOutputText(rawOutput: unknown): string | undefined {
+	if (typeof rawOutput === "string") return rawOutput.length > 0 ? rawOutput : undefined;
+	if (typeof rawOutput !== "object" || rawOutput === null || Array.isArray(rawOutput)) return undefined;
+	const rec = rawOutput as Record<string, unknown>;
+	for (const key of ["output", "text", "result", "summary", "content"]) {
+		const v = rec[key];
+		if (typeof v === "string" && v.length > 0) return v;
+	}
+	return undefined;
 }
 
 function stringField(v: unknown): string | undefined {
